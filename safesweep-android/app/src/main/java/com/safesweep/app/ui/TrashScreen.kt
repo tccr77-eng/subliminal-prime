@@ -75,11 +75,20 @@ fun TrashScreen(vm: MainViewModel, modifier: Modifier) {
         }
     }
 
-    if (confirmEmpty) AlertDialog(
-        onDismissRequest = { confirmEmpty = false },
+    if (confirmEmpty) EmptyBinDialog(vm) { confirmEmpty = false }
+}
+
+@Composable
+fun EmptyBinDialog(vm: MainViewModel, onClose: () -> Unit) {
+    val entries = vm.trashEntries
+    AlertDialog(
+        onDismissRequest = onClose,
         title = { Text("Empty the recycle bin?") },
-        text = { Text("${entries.size} items (${formatBytes(entries.sumOf { it.size })}) will be permanently deleted. This can't be undone.") },
-        confirmButton = { TextButton(onClick = { confirmEmpty = false; vm.emptyTrash() }) { Text("Empty") } },
-        dismissButton = { TextButton(onClick = { confirmEmpty = false }) { Text("Cancel") } },
+        text = {
+            Text("Everything in it (${entries.size} items, ${formatBytes(entries.sumOf { it.size })}) will be " +
+                "permanently deleted. This can't be undone.")
+        },
+        confirmButton = { TextButton(onClick = { onClose(); vm.emptyTrash() }) { Text("Empty") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
     )
 }

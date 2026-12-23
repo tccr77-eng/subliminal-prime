@@ -60,13 +60,16 @@ class Trash(private val guard: SafetyGuard) {
     fun list(): List<TrashEntry> {
         val children = dir.listFiles() ?: return emptyList()
         return children.filter { it.isDirectory && !guard.isSymlink(it) }.mapNotNull { e ->
-            val lines = runCatching { File(e, ORIGIN_FILE).readLines() }.getOrNull() ?: return@mapNotNull null
+            // If the record is unreadable, still show the item (restoring to Download) so it can't be
+            // stuck in the bin, invisible and using space.
+            val lines = runCatching { File(e, ORIGIN_FILE).readLines() }.getOrDefault(emptyList())
             val payload = File(e, "payload").listFiles()?.firstOrNull() ?: return@mapNotNull null
             TrashEntry(
                 entryDir = e,
                 payload = payload,
-                originalPath = lines.getOrNull(0) ?: return@mapNotNull null,
-                trashedAt = lines.getOrNull(1)?.toLongOrNull() ?: e.lastModified(),
+                originalPath = lines.getOrNull(0)?.takeIf { it.isNotBlank() }
+                    ?: File(guard.root, "Download/${payload.name}").path,
+                trashedAt = lines.getOrNull(1)?.toLongOrNull() ?: e.name.substringBefore('_').toLongOrNull() ?: e.lastModified(),
                 size = sizeOf(payload, guard),
                 isDirectory = payload.isDirectory,
             )
@@ -104,6 +107,13 @@ class Trash(private val guard: SafetyGuard) {
         for (e in list()) if (e.trashedAt < cutoff) {
             val s = e.size
             if (delete(e)) freed += s
+        }
+        // Records whose move never completed (e.g. the phone switched off midway) hold no file.
+        dir.listFiles()?.forEach { e ->
+            val started = e.name.substringBefore('_').toLongOrNull()
+            if (e.isDirectory && !guard.isSymlink(e) && started != null && started < cutoff &&
+                File(e, "payload").listFiles()?.isEmpty() == true
+            ) e.deleteRecursivelySafely()
         }
         return freed
     }

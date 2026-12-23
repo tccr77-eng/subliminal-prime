@@ -63,6 +63,7 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
     val ctx = LocalContext.current
     val expanded = remember { mutableStateMapOf<Category, Boolean>() }
     var confirm by remember { mutableStateOf(false) }
+    var confirmEmpty by remember { mutableStateOf(false) }
     val legacyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         vm.refreshPermissionsAndStats()
     }
@@ -105,9 +106,11 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
                             Text("${rep.itemsDone} items cleaned.")
                             if (rep.freedNow > 0) Text("${formatBytes(rep.freedNow)} freed immediately.")
                             if (rep.movedToTrash > 0) Text(
-                                "${formatBytes(rep.movedToTrash)} moved to the Recycle bin — restorable for " +
-                                    "${Trash.RETENTION_DAYS} days, then freed automatically (or empty it now)."
+                                "${formatBytes(rep.movedToTrash)} moved to the Recycle bin. You can restore it for " +
+                                    "${Trash.RETENTION_DAYS} days. It still uses space until then, or until you empty the bin."
                             )
+                            if (rep.movedToTrash > 0 && vm.trashEntries.isNotEmpty())
+                                OutlinedButton(onClick = { confirmEmpty = true }) { Text("Empty bin and free the space…") }
                             if (rep.failures.isNotEmpty()) {
                                 Text("${rep.failures.size} items were left untouched for safety:")
                                 rep.failures.take(5).forEach { (item, why) ->
@@ -155,8 +158,8 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
                 InfoCard(
                     title = "Clear all apps' caches",
                     body = "Uses Android's own built-in cache cleaner. Android asks you to confirm and " +
-                        "only removes caches — never app data, logins or settings. Apps just rebuild " +
-                        "what they need.",
+                        "only removes caches — never app data, logins or settings. Worth doing when space is " +
+                        "short; apps open a little slower until they rebuild them.",
                     button = "Open system cache cleaner",
                 ) {
                     runCatching { systemCacheClear.launch(Intent(StorageManager.ACTION_CLEAR_APP_CACHE)) }
@@ -182,6 +185,8 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
             }
         }
     }
+
+    if (confirmEmpty) EmptyBinDialog(vm) { confirmEmpty = false }
 
     if (confirm) {
         val toTrash = selectedItems.filter { it.category.useTrash }
@@ -357,9 +362,9 @@ private fun SafetyCard() {
                 Spacer(Modifier.height(8.dp))
                 listOf(
                     "No root. Android physically blocks normal apps from system files, so nothing that keeps your phone running can be touched.",
-                    "Never touches the Android/ folder (app data, game files), with one exception you review yourself: folders left by apps you've uninstalled.",
+                    "Never touches the Android/ folder (app data, game files), with two exceptions: folders left by apps you've uninstalled, and old WhatsApp/Telegram media and expired statuses. Chats and chat backups are always off limits.",
                     "Skips hidden folders, never follows shortcuts (symlinks), never removes standard folders like DCIM or Download.",
-                    "Your own files (large files, duplicates, old downloads, app leftovers) are never pre-ticked — you choose.",
+                    "Your own files (large files, duplicates, old downloads, screenshots, chat media, app leftovers) are never pre-ticked — you choose.",
                     "Everything except regenerable caches goes to a Recycle bin for ${Trash.RETENTION_DAYS} days first.",
                     "Each file is re-checked right before cleaning; if anything changed since the scan, it's skipped.",
                     "Apps are only ever uninstalled through Android's own confirmation dialog.",

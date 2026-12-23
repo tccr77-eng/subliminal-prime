@@ -12,8 +12,8 @@ android {
         applicationId = "com.safesweep.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionName = "1.0.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
+        versionCode = 100 + (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toInt()
+        versionName = "1.1.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
     }
 
     // A fixed, non-secret signing key (standard Android debug passwords) so every

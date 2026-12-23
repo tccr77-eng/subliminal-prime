@@ -21,10 +21,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -36,22 +32,24 @@ import com.safesweep.app.core.AppInfo
 import com.safesweep.app.core.formatBytes
 
 private const val DAY = 24L * 3600 * 1000
-private val FILTERS = listOf("Biggest caches", "Unused 30+ days", "Pre-installed")
+const val FILTER_CACHES = 0
+const val FILTER_UNUSED = 1
+const val FILTER_BACKGROUND = 2
+private val FILTERS = listOf("Biggest caches", "Unused 30+ days", "Busy in background", "Pre-installed")
 
 @Composable
-fun AppsScreen(vm: MainViewModel, modifier: Modifier) {
+fun AppsScreen(vm: MainViewModel, modifier: Modifier, filter: Int, onFilter: (Int) -> Unit) {
     val ctx = LocalContext.current
-    var filter by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(vm.usageAccess) { vm.loadApps() }
     val now = System.currentTimeMillis()
 
     val apps = vm.apps.orEmpty()
     val shown: List<AppInfo> = when (filter) {
-        0 -> apps.filter { it.cacheBytes > 0 }.sortedByDescending { it.cacheBytes }
-        1 -> apps.filter {
-            !it.isSystem && now - it.installedAt > 30 * DAY &&
-                (it.lastUsed == 0L || now - it.lastUsed > 30 * DAY)
-        }.sortedByDescending { it.appBytes + it.dataBytes + it.cacheBytes }
+        FILTER_CACHES -> apps.filter { it.cacheBytes > 0 }.sortedByDescending { it.cacheBytes }
+        // Without usage access every app would look unused, so show none.
+        FILTER_UNUSED -> if (!vm.usageAccess) emptyList() else apps.filter { it.isUnused(now) }
+            .sortedByDescending { it.appBytes + it.dataBytes + it.cacheBytes }
+        FILTER_BACKGROUND -> apps.filter { it.isBusyInBackground }.sortedByDescending { it.backgroundMs }
         else -> apps.filter { it.isSystem && AppAnalyzer.hasLauncherEntry(ctx.packageManager, it.packageName) }
             .sortedBy { it.label.lowercase() }
     }
@@ -76,7 +74,7 @@ fun AppsScreen(vm: MainViewModel, modifier: Modifier) {
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
             ) {
                 FILTERS.forEachIndexed { i, label ->
-                    FilterChip(selected = filter == i, onClick = { filter = i }, label = { Text(label) })
+                    FilterChip(selected = filter == i, onClick = { onFilter(i) }, label = { Text(label) })
                 }
             }
         }
@@ -84,12 +82,16 @@ fun AppsScreen(vm: MainViewModel, modifier: Modifier) {
         item {
             Text(
                 when (filter) {
-                    0 -> "Total app cache: ${formatBytes(apps.sumOf { it.cacheBytes })}. Android doesn't let any app " +
+                    FILTER_CACHES -> "Total app cache: ${formatBytes(apps.sumOf { it.cacheBytes })}. Android doesn't let any app " +
                         "wipe another app's cache directly — use \"Clear all apps' caches\" on the Clean tab, " +
                         "or tap an app and choose Storage → Clear cache. (Never \"Clear storage\" unless you " +
                         "want to reset that app.)"
-                    1 -> "Apps you installed but haven't opened in 30+ days. Uninstalling always goes through " +
-                        "Android's own confirmation. System apps are never listed here."
+                    FILTER_UNUSED -> "Apps you installed but haven't opened in 30+ days. Uninstalling always goes through " +
+                        "Android's own confirmation. System apps, keyboards and other apps " +
+                        "that work without being opened aren't listed. Uninstalling also removes that app's data."
+                    FILTER_BACKGROUND -> "Apps that kept working off-screen for over an hour in the last 7 days. " +
+                        "Fine for music, maps or fitness. For anything else, open App info → Battery → Restricted. " +
+                        "Don't restrict messaging or alarm apps, or their alerts may arrive late."
                     else -> "Apps that came with the phone. If you never use one, open App info and tap Disable " +
                         "(if offered). Android only offers Disable for apps that are safe to switch off, and you " +
                         "can re-enable them any time. SafeSweep never removes these itself."
@@ -101,7 +103,7 @@ fun AppsScreen(vm: MainViewModel, modifier: Modifier) {
         if (vm.appsLoading && vm.apps == null) item {
             Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         } else if (shown.isEmpty()) item {
-            Text(if (filter == 1 && !vm.usageAccess) "Needs Usage access to know which apps you use." else "Nothing here.")
+            Text(if (filter != FILTERS.lastIndex && !vm.usageAccess) "Needs Usage access (above)." else "Nothing here.")
         }
 
         items(shown, key = { it.packageName }) { app ->
@@ -116,16 +118,17 @@ fun AppsScreen(vm: MainViewModel, modifier: Modifier) {
                             style = MaterialTheme.typography.bodySmall,
                         )
                         Text(
-                            if (app.lastUsed == 0L) "No use recorded recently"
+                            if (filter == FILTER_BACKGROUND) "In background for ${app.backgroundMs / 3600_000} h this week"
+                            else if (app.lastUsed < app.installedAt) "No use recorded recently"
                             else "Last used ${(now - app.lastUsed) / DAY} days ago",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = { ctx.openAppInfo(app.packageName) }) {
-                            Text(if (filter == 0) "Clear cache…" else "App info")
+                            Text(if (filter == FILTER_CACHES) "Clear cache…" else "App info")
                         }
-                        if (filter == 1 && !app.isSystem) {
+                        if (filter == FILTER_UNUSED && !app.isSystem) {
                             OutlinedButton(onClick = { ctx.requestUninstall(app.packageName) }) { Text("Uninstall…") }
                         }
                     }

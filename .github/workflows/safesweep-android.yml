@@ -43,8 +43,8 @@ jobs:
       - name: Publish release (download this on your phone)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: safesweep-v1.0.${{ github.run_number }}
-          name: SafeSweep 1.0.${{ github.run_number }}
+          tag_name: safesweep-v1.1.${{ github.run_number }}
+          name: SafeSweep 1.1.${{ github.run_number }}
           target_commitish: ${{ github.sha }}
           files: safesweep-android/SafeSweep.apk
           body: |

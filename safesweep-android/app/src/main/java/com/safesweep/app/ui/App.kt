@@ -12,6 +12,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.RestoreFromTrash
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +55,7 @@ private data class Tab(val label: String, val icon: ImageVector)
 
 private val TABS = listOf(
     Tab("Clean", Icons.Filled.CleaningServices),
+    Tab("Speed", Icons.Filled.Speed),
     Tab("Apps", Icons.Filled.Apps),
     Tab("Recycle bin", Icons.Filled.RestoreFromTrash),
 )
@@ -63,6 +65,7 @@ private val TABS = listOf(
 fun SafeSweepApp(vm: MainViewModel) {
     SafeSweepTheme {
         var tab by rememberSaveable { mutableIntStateOf(0) }
+        var appsFilter by rememberSaveable { mutableIntStateOf(0) }
         val snackbar = remember { SnackbarHostState() }
         LaunchedEffect(vm.message) {
             vm.message?.let { snackbar.showSnackbar(it); vm.message = null }
@@ -86,7 +89,8 @@ fun SafeSweepApp(vm: MainViewModel) {
             val mod = Modifier.padding(padding)
             when (tab) {
                 0 -> CleanScreen(vm, mod)
-                1 -> AppsScreen(vm, mod)
+                1 -> SpeedScreen(vm, mod, onClean = { tab = 0 }, onApps = { appsFilter = it; tab = 2 })
+                2 -> AppsScreen(vm, mod, appsFilter) { appsFilter = it }
                 else -> TrashScreen(vm, mod)
             }
         }
@@ -116,6 +120,10 @@ fun Context.openUsageAccess() = safeStart(
     Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:$packageName")),
     Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS),
 )
+
+fun Context.openBatterySaver() = safeStart(Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS))
+
+fun Context.openAccessibility() = safeStart(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
 
 fun Context.openAppInfo(pkg: String) =
     safeStart(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg")))

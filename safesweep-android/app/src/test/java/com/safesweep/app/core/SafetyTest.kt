@@ -64,11 +64,11 @@ class SafetyTest {
         }
         assertNotNull(guard.checkDeletable(file("Android/data/com.app/cache/x.tmp")))
         assertNotNull(guard.checkDeletable(file("Android/obb/com.game/main.obb")))
-        assertNotNull(guard.checkDeletable(file("Android/media/com.app/x.jpg"), allowLeftoverMediaFolder = true))
+        assertNotNull(guard.checkDeletable(file("Android/media/com.app/x.jpg"), SafetyGuard.Scope.LEFTOVER_MEDIA))
         File(root, "Android/media/com.gone.app").mkdirs()
         // leftover folder itself: only when explicitly allowed
         assertNotNull(guard.checkDeletable(File(root, "Android/media/com.gone.app")))
-        assertNull(guard.checkDeletable(File(root, "Android/media/com.gone.app"), allowLeftoverMediaFolder = true))
+        assertNull(guard.checkDeletable(File(root, "Android/media/com.gone.app"), SafetyGuard.Scope.LEFTOVER_MEDIA))
         // but files inside standard folders are allowed
         assertNull(guard.checkDeletable(file("Download/old.zip")))
     }
@@ -97,7 +97,8 @@ class SafetyTest {
     @Test
     fun scannerFindsTheRightThings() {
         file("DCIM/.thumbnails/123.jpg")
-        file("Download/app-release.apk")
+        file("Download/app-release.apk", ageDays = 2)
+        file("Download/still-downloading.apk")           // too new: may not be finished
         file("Download/old-report.pdf", ageDays = 200)
         file("Download/new-report.pdf", ageDays = 1)
         file("Documents/trace.log", ageDays = 3)
@@ -117,7 +118,7 @@ class SafetyTest {
         assertEquals(listOf("Download/app-release.apk"), cat(Category.APK_FILES))
         assertEquals(listOf("Download/old-report.pdf"), cat(Category.OLD_DOWNLOADS))
         assertEquals(listOf("Documents/trace.log"), cat(Category.TEMP_FILES))
-        assertEquals(listOf("Empty/inner"), cat(Category.EMPTY_FOLDERS))
+        assertEquals(listOf("Empty", "Empty/inner"), cat(Category.EMPTY_FOLDERS))
         assertEquals(listOf("Android/media/com.gone.app"), cat(Category.LEFTOVER_APP_FOLDERS))
 
         val all = r.items.map { it.file.relativeTo(root).path }
@@ -169,7 +170,7 @@ class SafetyTest {
 
     @Test
     fun cleanMovesToTrashAndRestoreWorks() {
-        val apk = file("Download/app.apk", 1234)
+        val apk = file("Download/app.apk", 1234, ageDays = 2)
         val thumb = file("DCIM/.thumbnails/1.jpg", 50)
         val r = scan()
         val trash = Trash(guard)
@@ -192,7 +193,7 @@ class SafetyTest {
 
     @Test
     fun cleanSkipsFilesChangedSinceScan() {
-        val apk = file("Download/app.apk", 100)
+        val apk = file("Download/app.apk", 100, ageDays = 2)
         val items = scan().items.filter { it.category == Category.APK_FILES }
         apk.writeBytes(ByteArray(200)) // an app rewrote it after the scan
         val rep = Cleaner(guard, Trash(guard)).clean(items)
@@ -259,5 +260,175 @@ class SafetyTest {
         d.deleteRecursivelySafely()
         assertTrue(keep.exists())
         assertFalse(d.exists())
+    }
+
+    // ---------------------------------------------------------------- 1.1 additions
+
+    private fun paths(r: ScanResult, c: Category) =
+        r.items.filter { it.category == c }.map { it.file.relativeTo(root).path }.sorted()
+
+    private fun cleaner(isInstalled: (String) -> Boolean = { false }) = Cleaner(guard, Trash(guard), isInstalled)
+
+    @Test
+    fun tickingEverythingStillKeepsOneCopyOfADuplicate() {
+        val size = 600 * 1024
+        val a = file("Download/a.zip", size, ageDays = 200, content = 7)
+        val b = file("Download/b.zip", size, ageDays = 150, content = 7)
+        cleaner().clean(scan().items)
+        assertEquals(1, listOf(a, b).count { it.exists() })
+    }
+
+    @Test
+    fun duplicateIsKeptIfItsOriginalDisappeared() {
+        val size = 600 * 1024
+        val original = file("DCIM/Camera/a.jpg", size, content = 7)
+        val copy = file("Documents/a.jpg", size, content = 7)
+        val dups = scan().items.filter { it.category == Category.DUPLICATES }
+        assertEquals(1, dups.size)
+        original.delete()
+        assertEquals(0, cleaner().clean(dups).itemsDone)
+        assertTrue(copy.exists())
+    }
+
+    @Test
+    fun galleryMarkerFilesAreNotTreatedAsThumbnails() {
+        file("DCIM/.thumbnails/.nomedia")
+        file("DCIM/.thumbnails/.database_uuid")
+        file("DCIM/.thumbnails/1.jpg")
+        file("DCIM/.thumbnails/.thumbdata4--123")
+        assertEquals(listOf("DCIM/.thumbnails/.thumbdata4--123", "DCIM/.thumbnails/1.jpg"),
+            paths(scan(), Category.THUMBNAILS))
+    }
+
+    @Test
+    fun thumbnailsOnlyPreselectedWhenAsked() {
+        file("DCIM/.thumbnails/1.jpg")
+        assertFalse(scan().items.single().preselected)
+        val low = JunkScanner(guard, setOf("a.b"), now, JunkScanner.Config(preselectThumbnails = true)).scan()
+        assertTrue(low.items.single().preselected)
+    }
+
+    @Test
+    fun installersArePreselectedOnlyWhenRedundant() {
+        file("Download/have.apk", ageDays = 3)
+        file("Download/lost.apk", ageDays = 3)
+        val r = JunkScanner(guard, setOf("a.b"), now,
+            apkVerdict = { JunkScanner.ApkVerdict(null, it.name == "have.apk") }).scan()
+        assertEquals(mapOf("have.apk" to true, "lost.apk" to false), r.items.associate { it.file.name to it.preselected })
+    }
+
+    @Test
+    fun abandonedDownloadsAndSystemBin() {
+        val past = (now - 10 * day) / 1000
+        val future = (now + 10 * day) / 1000
+        file("Download/film.mp4.crdownload", ageDays = 20)
+        file("Download/new.zip.crdownload", ageDays = 1)
+        file("Download/.pending-$past-old.zip", ageDays = 20)
+        file("Download/.pending-$future-active.zip", ageDays = 20)
+        file("DCIM/Camera/.trashed-$future-IMG.jpg", ageDays = 5)
+        val r = scan()
+        assertEquals(listOf("Download/.pending-$past-old.zip", "Download/film.mp4.crdownload"),
+            paths(r, Category.INCOMPLETE_DOWNLOADS))
+        assertEquals(listOf("DCIM/Camera/.trashed-$future-IMG.jpg"), paths(r, Category.SYSTEM_BIN))
+        assertTrue(r.items.filter { it.category == Category.SYSTEM_BIN }.none { it.preselected })
+    }
+
+    @Test
+    fun oldScreenshotsAreFoundButNotTicked() {
+        file("Pictures/Screenshots/old.png", ageDays = 100)
+        file("DCIM/Screenshots/new.png", ageDays = 10)
+        val r = scan()
+        assertEquals(listOf("Pictures/Screenshots/old.png"), paths(r, Category.OLD_SCREENSHOTS))
+        assertFalse(r.items.single().preselected)
+    }
+
+    @Test
+    fun chatScanOnlyTouchesMediaAndExpiredStatuses() {
+        val wa = "Android/media/com.whatsapp/WhatsApp"
+        val big = 300 * 1024
+        file("$wa/Media/WhatsApp Video/Sent/old.mp4", big, ageDays = 300)
+        file("$wa/Media/WhatsApp Images/recent.jpg", big, ageDays = 20)
+        file("$wa/Media/WhatsApp Documents/contract.pdf", big, ageDays = 300)
+        file("$wa/Media/WhatsApp Stickers/s.webp", big, ageDays = 300)
+        file("$wa/Media/.Statuses/seen.jpg", ageDays = 5)
+        file("$wa/Media/.Statuses/today.jpg", ageDays = 0)
+        file("$wa/Media/.Statuses/.nomedia", ageDays = 5)
+        file("$wa/Databases/msgstore.db.crypt15", big, ageDays = 300)
+        file("$wa/Backups/wa.db.crypt15", big, ageDays = 300)
+        file("Android/media/org.telegram.messenger/Telegram/Telegram Images/t.jpg", big, ageDays = 300)
+
+        val r = scan(setOf("com.whatsapp", "org.telegram.messenger"))
+        assertEquals(listOf("$wa/Media/.Statuses/seen.jpg"), paths(r, Category.CHAT_CACHE))
+        assertEquals(listOf("$wa/Media/WhatsApp Video/Sent/old.mp4",
+            "Android/media/org.telegram.messenger/Telegram/Telegram Images/t.jpg"), paths(r, Category.CHAT_MEDIA))
+        assertEquals(3, r.items.size)
+        assertTrue(r.items.filter { it.category == Category.CHAT_MEDIA }.none { it.preselected })
+
+        assertEquals(3, cleaner().clean(r.items).itemsDone)
+        assertTrue(File(root, "$wa/Databases/msgstore.db.crypt15").exists())
+        val trash = Trash(guard)
+        trash.list().forEach { assertNull(trash.restore(it)) }
+        assertTrue(File(root, "$wa/Media/WhatsApp Video/Sent/old.mp4").exists())
+    }
+
+    @Test
+    fun guardNeverAllowsChatBackupsInAnyScope() {
+        val inApp = file("Android/media/com.whatsapp/WhatsApp/Databases/msgstore.db.crypt14")
+        val disguised = file("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/x.db.crypt14")
+        val legacy = file("WhatsApp/Databases/msgstore-2026-01-01.1.db.crypt14")
+        for (f in listOf(inApp, disguised, legacy)) for (s in SafetyGuard.Scope.entries)
+            assertNotNull("$f $s", guard.checkDeletable(f, s))
+        // The chat exception must not open up other apps, or anything outside Android/media.
+        assertNotNull(guard.checkDeletable(
+            file("Android/media/com.other/WhatsApp/Media/WhatsApp Images/a.jpg"), SafetyGuard.Scope.CHAT_MEDIA))
+        assertNotNull(guard.checkDeletable(file("Documents/a.jpg"), SafetyGuard.Scope.CHAT_MEDIA))
+    }
+
+    @Test
+    fun leftoverIsKeptIfAppWasInstalledSinceScan() {
+        file("Android/media/com.gone.app/x.jpg")
+        val items = scan().items.filter { it.category == Category.LEFTOVER_APP_FOLDERS }
+        assertEquals(1, items.size)
+        assertEquals(0, cleaner { it == "com.gone.app" }.clean(items).itemsDone)
+        assertTrue(File(root, "Android/media/com.gone.app/x.jpg").exists())
+        assertEquals(1, cleaner().clean(items).itemsDone)
+    }
+
+    @Test
+    fun leftoversSkippedWhenInstalledListIsEmpty() {
+        file("Android/media/com.gone.app/x.jpg")
+        assertTrue(scan(emptySet()).items.isEmpty())
+    }
+
+    @Test
+    fun nestedEmptyFoldersGoInOnePass() {
+        File(root, "A/B/C").mkdirs()
+        file("Keep/x.txt")
+        File(root, "Keep/empty").mkdirs()
+        File(root, "DCIM").mkdirs()
+        assertEquals(4, cleaner().clean(scan().items).itemsDone)
+        assertFalse(File(root, "A").exists())
+        assertTrue(File(root, "Keep/x.txt").exists())
+        assertTrue(File(root, "DCIM").exists())
+    }
+
+    @Test
+    fun trashEntryWithLostRecordCanStillBeRestored() {
+        val trash = Trash(guard)
+        assertNull(trash.moveIn(file("Documents/a.txt")))
+        File(trash.list().single().entryDir, Trash.ORIGIN_FILE).delete()
+        assertNull(trash.restore(trash.list().single()))
+        assertTrue(File(root, "Download/a.txt").exists())
+    }
+
+    @Test
+    fun speedAdvice() {
+        val gb = 1024L * 1024 * 1024
+        val good = PhoneState(256 * gb, 60 * gb, day, false, false, false, emptyList(), 0, 0)
+        assertTrue(SpeedAdvisor.evaluate(good).all { it.ok })
+        val bad = PhoneState(128 * gb, 5 * gb, 20 * day, true, true, true, listOf("Reader"), 4, 2)
+        assertEquals(8, SpeedAdvisor.evaluate(bad).count { !it.ok })
+        assertFalse(SpeedAdvisor.isLowOnSpace(512 * gb, 25 * gb))
+        assertTrue(SpeedAdvisor.isLowOnSpace(64 * gb, 8 * gb))
     }
 }

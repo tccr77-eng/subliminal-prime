@@ -1,14 +1,26 @@
 package com.safesweep.app.core
 
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.ActivityManager
 import android.app.AppOpsManager
+import android.app.WallpaperManager
+import android.app.admin.DevicePolicyManager
 import android.app.usage.StorageStatsManager
 import android.app.usage.UsageStatsManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Environment
+import android.os.PowerManager
 import android.os.Process
+import android.os.StatFs
+import android.os.SystemClock
 import android.os.storage.StorageManager
+import android.view.accessibility.AccessibilityManager
+import android.view.inputmethod.InputMethodManager
+import androidx.core.app.NotificationManagerCompat
 
 data class AppInfo(
     val packageName: String,
@@ -20,7 +32,18 @@ data class AppInfo(
     /** 0 = no usage recorded in the period Android keeps. */
     val lastUsed: Long,
     val installedAt: Long,
-)
+    /** Time spent running a foreground service (working without being on screen) in the last 7 days. */
+    val backgroundMs: Long = 0,
+    /** Keyboards, launchers, accessibility tools etc. work without ever being "opened". */
+    val worksUnopened: Boolean = false,
+) {
+    fun isUnused(now: Long, days: Int = 30): Boolean {
+        val cutoff = now - days * 24L * 3600 * 1000
+        return !isSystem && !worksUnopened && installedAt in 1 until cutoff && lastUsed < cutoff
+    }
+
+    val isBusyInBackground: Boolean get() = !isSystem && backgroundMs >= 3600_000L
+}
 
 /** Read-only look at installed apps. It never changes anything itself. */
 object AppAnalyzer {
@@ -36,9 +59,72 @@ object AppAnalyzer {
         return mode == AppOpsManager.MODE_ALLOWED
     }
 
-    fun installedPackageNames(ctx: Context): Set<String> =
-        @Suppress("DEPRECATION")
-        ctx.packageManager.getInstalledApplications(0).map { it.packageName }.toSet()
+    /**
+     * Everything Android still knows about, including archived apps and apps removed with their data
+     * kept, because those can come back and expect their files to be there.
+     */
+    fun installedPackageNames(ctx: Context): Set<String> {
+        val pm = ctx.packageManager
+        val apps = if (Build.VERSION.SDK_INT >= 35) {
+            pm.getInstalledApplications(
+                PackageManager.ApplicationInfoFlags.of(
+                    PackageManager.MATCH_ARCHIVED_PACKAGES or PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong()
+                )
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getInstalledApplications(PackageManager.MATCH_UNINSTALLED_PACKAGES)
+        }
+        return apps.map { it.packageName }.toSet()
+    }
+
+    /** Apps that do their job without being opened, so "last used" says nothing about them. */
+    private fun worksUnopened(ctx: Context): Set<String> {
+        val pkgs = HashSet<String>()
+        runCatching {
+            ctx.getSystemService(InputMethodManager::class.java).enabledInputMethodList.mapTo(pkgs) { it.packageName }
+        }
+        runCatching { accessibilityServices(ctx).mapTo(pkgs) { it.resolveInfo.serviceInfo.packageName } }
+        runCatching {
+            ctx.getSystemService(DevicePolicyManager::class.java).activeAdmins?.mapTo(pkgs) { it.packageName }
+        }
+        runCatching { WallpaperManager.getInstance(ctx).wallpaperInfo?.let { pkgs += it.packageName } }
+        runCatching { pkgs += NotificationManagerCompat.getEnabledListenerPackages(ctx) }
+        runCatching {
+            ctx.packageManager.resolveActivity(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY
+            )?.let { pkgs += it.activityInfo.packageName }
+        }
+        return pkgs
+    }
+
+    private fun accessibilityServices(ctx: Context): List<AccessibilityServiceInfo> =
+        ctx.getSystemService(AccessibilityManager::class.java)
+            .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+
+    /** [apps] is null when usage access is off or they aren't loaded yet. */
+    fun phoneState(ctx: Context, apps: List<AppInfo>?): PhoneState {
+        val st = StatFs(Environment.getDataDirectory().path)
+        val mem = ActivityManager.MemoryInfo()
+        ctx.getSystemService(ActivityManager::class.java).getMemoryInfo(mem)
+        val power = ctx.getSystemService(PowerManager::class.java)
+        val now = System.currentTimeMillis()
+        return PhoneState(
+            totalBytes = st.totalBytes,
+            freeBytes = st.availableBytes,
+            uptimeMs = SystemClock.elapsedRealtime(),
+            lowMemory = mem.lowMemory,
+            powerSaver = power.isPowerSaveMode,
+            overheating = Build.VERSION.SDK_INT >= 29 && runCatching {
+                power.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+            }.getOrDefault(false),
+            accessibilityServices = runCatching {
+                accessibilityServices(ctx).map { it.resolveInfo.loadLabel(ctx.packageManager).toString() }.distinct()
+            }.getOrDefault(emptyList()),
+            unusedApps = apps?.count { it.isUnused(now) },
+            busyBackgroundApps = if (Build.VERSION.SDK_INT >= 29) apps?.count { it.isBusyInBackground } else null,
+        )
+    }
 
     fun loadApps(ctx: Context): List<AppInfo> {
         val pm = ctx.packageManager
@@ -52,6 +138,15 @@ object AppAnalyzer {
                     .mapValues { it.value.lastTimeUsed }
             }.getOrDefault(emptyMap())
         } else emptyMap()
+
+        val backgroundMap: Map<String, Long> = if (usage && Build.VERSION.SDK_INT >= 29) {
+            val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            runCatching {
+                usm.queryAndAggregateUsageStats(now - 7L * 24 * 3600 * 1000, now)
+                    .mapValues { it.value.totalTimeForegroundServiceUsed }
+            }.getOrDefault(emptyMap())
+        } else emptyMap()
+        val unopened = worksUnopened(ctx)
 
         val ssm = ctx.getSystemService(Context.STORAGE_STATS_SERVICE) as StorageStatsManager
         val user = Process.myUserHandle()
@@ -75,6 +170,8 @@ object AppAnalyzer {
                 cacheBytes = stats?.cacheBytes ?: 0,
                 lastUsed = lastUsedMap[ai.packageName] ?: 0L,
                 installedAt = installedAt,
+                backgroundMs = backgroundMap[ai.packageName] ?: 0L,
+                worksUnopened = ai.packageName in unopened || !hasLauncherEntry(pm, ai.packageName),
             )
         }
     }

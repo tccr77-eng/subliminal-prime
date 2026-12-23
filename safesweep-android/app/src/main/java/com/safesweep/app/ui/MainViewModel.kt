@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.safesweep.app.core.AppAnalyzer
@@ -22,8 +23,11 @@ import com.safesweep.app.core.JunkItem
 import com.safesweep.app.core.JunkScanner
 import com.safesweep.app.core.SafetyGuard
 import com.safesweep.app.core.ScanResult
+import com.safesweep.app.core.SpeedAdvisor
+import com.safesweep.app.core.SpeedTip
 import com.safesweep.app.core.Trash
 import com.safesweep.app.core.TrashEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,6 +56,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var report by mutableStateOf<CleanReport?>(null)
     private var scanJob: Job? = null
 
+    // speed check
+    var tips by mutableStateOf<List<SpeedTip>>(emptyList()); private set
+
     // apps
     var apps by mutableStateOf<List<AppInfo>?>(null); private set
     var appsLoading by mutableStateOf(false); private set
@@ -69,9 +76,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val mi = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
         storage = StorageInfo(st.totalBytes, st.availableBytes, mi.totalMem, mi.availMem)
+        refreshTips()
         if (storageAccess) viewModelScope.launch {
             withContext(Dispatchers.IO) { trash.purgeExpired() }
             loadTrash()
+        }
+    }
+
+    private fun refreshTips() {
+        val known = apps.takeIf { usageAccess }
+        viewModelScope.launch {
+            tips = withContext(Dispatchers.IO) {
+                runCatching { SpeedAdvisor.evaluate(AppAnalyzer.phoneState(ctx, known)) }.getOrDefault(emptyList())
+            }
         }
     }
 
@@ -80,22 +97,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         report = null
         scanning = true
         scanJob = viewModelScope.launch {
-            val r = withContext(Dispatchers.IO) {
+            val r = try { withContext(Dispatchers.IO) {
                 val pm = ctx.packageManager
                 val installed = runCatching { AppAnalyzer.installedPackageNames(ctx) }.getOrNull()
                 val job = coroutineContext
+                val st = StatFs(Environment.getDataDirectory().path)
                 JunkScanner(
                     guard = guard,
                     installedPackages = installed,
-                    apkNote = { f -> apkNote(pm, f, installed) },
+                    config = JunkScanner.Config(
+                        preselectThumbnails = SpeedAdvisor.isLowOnSpace(st.totalBytes, st.availableBytes),
+                    ),
+                    apkVerdict = { f -> apkVerdict(pm, f) },
                 ).scan(
                     progress = { n, cur -> scanProgress.value = n to cur },
                     isCancelled = { !job.isActive },
                 )
+            } } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                scanning = false
+                message = "The scan stopped early (${e.javaClass.simpleName}). Nothing was changed."
+                return@launch
             }
             result = r
             selected.clear()
-            r.items.forEach { selected[it.path] = it.category.selectedByDefault }
+            r.items.forEach { selected[it.path] = it.preselected }
             scanning = false
         }
     }
@@ -105,9 +132,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         scanning = false
     }
 
-    private fun apkNote(pm: PackageManager, f: java.io.File, installed: Set<String>?): String? {
-        val info = runCatching { pm.getPackageArchiveInfo(f.path, 0) }.getOrNull() ?: return "Damaged / incomplete"
-        return if (installed?.contains(info.packageName) == true) "App already installed" else "App not installed"
+    /** Only an installer for an app you already have, at the same or a newer version, is redundant. */
+    private fun apkVerdict(pm: PackageManager, f: java.io.File): JunkScanner.ApkVerdict {
+        if (!f.name.endsWith(".apk", ignoreCase = true)) return JunkScanner.ApkVerdict("App bundle", false)
+        val info = runCatching { pm.getPackageArchiveInfo(f.path, 0) }.getOrNull()
+            ?: return JunkScanner.ApkVerdict("Can't be read, may be damaged", false)
+        val current = runCatching { pm.getPackageInfo(info.packageName, 0) }.getOrNull()
+            ?: return JunkScanner.ApkVerdict("App not installed", false)
+        return if (PackageInfoCompat.getLongVersionCode(current) >= PackageInfoCompat.getLongVersionCode(info))
+            JunkScanner.ApkVerdict("App already installed", true)
+        else JunkScanner.ApkVerdict("Newer than the version you have", false)
     }
 
     fun selectedItems(): List<JunkItem> = result?.items?.filter { selected[it.path] == true }.orEmpty()
@@ -117,7 +151,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (items.isEmpty() || cleaning) return
         cleaning = true
         viewModelScope.launch {
-            val rep = withContext(Dispatchers.IO) { Cleaner(guard, trash).clean(items) }
+            val rep = withContext(Dispatchers.IO) {
+                val installed = runCatching { AppAnalyzer.installedPackageNames(ctx) }.getOrDefault(emptySet())
+                    .mapTo(HashSet()) { it.lowercase() }
+                // If the list can't be read, treat every app as installed so its folder is left alone.
+                Cleaner(guard, trash, isInstalled = { installed.isEmpty() || it.lowercase() in installed }).clean(items)
+            }
             val failedPaths = rep.failures.map { it.first.path }.toSet()
             result = result?.let { r ->
                 r.copy(items = r.items.filter { it.path in failedPaths || selected[it.path] != true })
@@ -135,6 +174,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             apps = withContext(Dispatchers.IO) { runCatching { AppAnalyzer.loadApps(ctx) }.getOrDefault(emptyList()) }
             appsLoading = false
+            refreshTips()
         }
     }
 
@@ -154,8 +194,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun emptyTrash() = viewModelScope.launch {
-        withContext(Dispatchers.IO) { trash.list().forEach { trash.delete(it) } }
-        message = "Recycle bin emptied"
+        val left = withContext(Dispatchers.IO) { trash.list().count { !trash.delete(it) } }
+        message = if (left == 0) "Recycle bin emptied" else "$left item(s) could not be removed"
+        report = null
         loadTrash(); refreshPermissionsAndStats()
     }
 }
