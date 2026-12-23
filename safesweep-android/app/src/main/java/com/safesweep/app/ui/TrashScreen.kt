@@ -33,6 +33,7 @@ fun TrashScreen(vm: MainViewModel, modifier: Modifier) {
     LaunchedEffect(Unit) { vm.loadTrash() }
     var confirmEmpty by remember { mutableStateOf(false) }
     val entries = vm.trashEntries
+    val totalBytes = remember(entries) { entries.sumOf { it.size } }
     val now = System.currentTimeMillis()
 
     LazyColumn(
@@ -45,7 +46,7 @@ fun TrashScreen(vm: MainViewModel, modifier: Modifier) {
                 Column(Modifier.padding(16.dp)) {
                     Text("Recycle bin", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "${entries.size} items · ${formatBytes(entries.sumOf { it.size })}. Items are kept for " +
+                        "${entries.size} items · ${formatBytes(totalBytes)}. Items are kept for " +
                             "${Trash.RETENTION_DAYS} days so you can put them back, then removed for good automatically.",
                         style = MaterialTheme.typography.bodySmall,
                     )

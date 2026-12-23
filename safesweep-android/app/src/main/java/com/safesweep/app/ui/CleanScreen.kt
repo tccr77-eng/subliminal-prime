@@ -46,13 +46,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.safesweep.app.core.Category
 import com.safesweep.app.core.JunkItem
+import com.safesweep.app.core.LastExit
+import com.safesweep.app.core.Selection
 import com.safesweep.app.core.Trash
 import com.safesweep.app.core.formatBytes
 
@@ -71,9 +75,11 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
         vm.refreshPermissionsAndStats()
     }
     val result = vm.result
-    val grouped = result?.byCategory().orEmpty()
-    val selectedItems = vm.selectedItems()
-    val selectedBytes = selectedItems.sumOf { it.size }
+    // Reading the version makes this redraw when ticks change. Everything read here is a ready-made total.
+    val version = vm.selectionVersion
+    val selection = vm.selection
+    val tickedCount = remember(version, selection) { selection?.tickedCount ?: 0 }
+    val tickedBytes = remember(version, selection) { selection?.tickedBytes ?: 0L }
 
     Column(modifier) {
         LazyColumn(
@@ -81,6 +87,9 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            vm.lastProblem?.let { p ->
+                item { ProblemCard(p, onDismiss = { vm.dismissProblem() }) }
+            }
             item { StorageCard(vm.storage) }
 
             if (!vm.storageAccess) item {
@@ -122,26 +131,28 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
                 }
             }
 
-            if (result != null && !vm.scanning) {
+            if (result != null && selection != null && !vm.scanning) {
                 item {
                     Text(
                         if (result.items.isEmpty()) "Nothing to clean — your storage is tidy."
-                        else "Found ${formatBytes(result.items.sumOf { it.size })} in ${result.items.size} items " +
+                        else "Found ${formatBytes(selection.totalBytes)} in ${result.items.size} items " +
                             "(${result.filesScanned} files checked).",
                         style = MaterialTheme.typography.titleSmall,
                     )
                 }
-                grouped.forEach { (cat, list) ->
+                selection.groups.forEach { group ->
+                    val cat = group.category
+                    val list = group.items
                     item(key = "cat_${cat.name}") {
                         CategoryHeader(
-                            cat, list, vm,
+                            group, version, onTickAll = { vm.tickAll(group, it) },
                             expanded = expanded[cat] == true,
                             onToggleExpand = { expanded[cat] = expanded[cat] != true },
                         )
                     }
                     if (expanded[cat] == true) {
                         items(list.take(MAX_ROWS_PER_CATEGORY), key = { it.path }) { item ->
-                            ItemRow(item, vm.selected[item.path] == true) { vm.selected[item.path] = it }
+                            ItemRow(item, checked = version >= 0 && group.isTicked(item)) { vm.tick(group, item, it) }
                         }
                         if (list.size > MAX_ROWS_PER_CATEGORY) item {
                             Text(
@@ -170,7 +181,7 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
             item { SafetyCard() }
         }
 
-        if (selectedItems.isNotEmpty() && !vm.scanning) {
+        if ((tickedCount > 0 || vm.cleaning) && !vm.scanning) {
             Surface(tonalElevation = 3.dp) {
                 Button(
                     onClick = { confirm = true },
@@ -179,8 +190,10 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
                 ) {
                     if (vm.cleaning) {
                         CircularProgressIndicator(Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp)); Text("Cleaning…")
-                    } else Text("Clean ${selectedItems.size} items (${formatBytes(selectedBytes)})")
+                        Spacer(Modifier.width(8.dp))
+                        val (done, total) = vm.cleanProgress.collectAsState().value
+                        Text("Cleaning… $done of $total")
+                    } else Text("Clean $tickedCount items (${formatBytes(tickedBytes)})")
                 }
             }
         }
@@ -189,19 +202,20 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
     if (confirmEmpty) EmptyBinDialog(vm) { confirmEmpty = false }
 
     if (confirm) {
-        val toTrash = selectedItems.filter { it.category.useTrash }
-        val direct = selectedItems.filter { !it.category.useTrash }
+        val (toTrash, direct) = selection?.groups.orEmpty().partition { it.category.useTrash }
+        val trashCount = toTrash.sumOf { it.tickedCount }
+        val directCount = direct.sumOf { it.tickedCount }
         AlertDialog(
             onDismissRequest = { confirm = false },
-            title = { Text("Clean ${selectedItems.size} items?") },
+            title = { Text("Clean $tickedCount items?") },
             text = {
                 Column {
-                    if (toTrash.isNotEmpty()) Text(
-                        "• ${toTrash.size} items (${formatBytes(toTrash.sumOf { it.size })}) go to the " +
+                    if (trashCount > 0) Text(
+                        "• $trashCount items (${formatBytes(toTrash.sumOf { it.tickedBytes })}) go to the " +
                             "Recycle bin. You can restore them for ${Trash.RETENTION_DAYS} days."
                     )
-                    if (direct.isNotEmpty()) Text(
-                        "• ${direct.size} cache files / empty folders (${formatBytes(direct.sumOf { it.size })}) " +
+                    if (directCount > 0) Text(
+                        "• $directCount cache files / empty folders (${formatBytes(direct.sumOf { it.tickedBytes })}) " +
                             "are removed. Android recreates thumbnails automatically."
                     )
                     Spacer(Modifier.height(8.dp))
@@ -211,6 +225,22 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
             confirmButton = { TextButton(onClick = { confirm = false; vm.clean() }) { Text("Clean") } },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+private fun ProblemCard(problem: LastExit.Problem, onDismiss: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+        Column(Modifier.padding(16.dp).fillMaxWidth()) {
+            Text("SafeSweep closed by itself last time", style = MaterialTheme.typography.titleMedium)
+            Text("Android says ${problem.summary}. Copy the details if you want to report it. Nothing is sent by the app.",
+                style = MaterialTheme.typography.bodySmall)
+            Row {
+                TextButton(onClick = { clipboard.setText(AnnotatedString(problem.details)) }) { Text("Copy details") }
+                TextButton(onClick = onDismiss) { Text("Dismiss") }
+            }
+        }
     }
 }
 
@@ -272,14 +302,16 @@ private fun ScanCard(vm: MainViewModel) {
 
 @Composable
 private fun CategoryHeader(
-    cat: Category, list: List<JunkItem>, vm: MainViewModel,
+    group: Selection.Group, version: Int, onTickAll: (Boolean) -> Unit,
     expanded: Boolean, onToggleExpand: () -> Unit,
 ) {
-    val sel = list.count { vm.selected[it.path] == true }
-    val state = when (sel) {
-        0 -> ToggleableState.Off
-        list.size -> ToggleableState.On
-        else -> ToggleableState.Indeterminate
+    val cat = group.category
+    val state = remember(group, version) {
+        when {
+            group.tickedCount == 0 -> ToggleableState.Off
+            group.isAllTicked -> ToggleableState.On
+            else -> ToggleableState.Indeterminate
+        }
     }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(vertical = 8.dp)) {
@@ -288,12 +320,11 @@ private fun CategoryHeader(
                 modifier = Modifier.clickable(onClick = onToggleExpand).padding(end = 12.dp),
             ) {
                 TriStateCheckbox(state = state, onClick = {
-                    val newValue = state != ToggleableState.On
-                    list.forEach { vm.selected[it.path] = newValue }
+                    onTickAll(state != ToggleableState.On)
                 })
                 Column(Modifier.weight(1f)) {
                     Text(cat.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text("${list.size} items · ${formatBytes(list.sumOf { it.size })}",
+                    Text("${group.items.size} items · ${formatBytes(group.totalBytes)}",
                         style = MaterialTheme.typography.bodySmall)
                 }
                 Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, contentDescription = "Show items")

@@ -8,7 +8,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
@@ -21,8 +21,10 @@ import com.safesweep.app.core.CleanReport
 import com.safesweep.app.core.Cleaner
 import com.safesweep.app.core.JunkItem
 import com.safesweep.app.core.JunkScanner
+import com.safesweep.app.core.LastExit
 import com.safesweep.app.core.SafetyGuard
 import com.safesweep.app.core.ScanResult
+import com.safesweep.app.core.Selection
 import com.safesweep.app.core.SpeedAdvisor
 import com.safesweep.app.core.SpeedTip
 import com.safesweep.app.core.Trash
@@ -37,11 +39,15 @@ import kotlinx.coroutines.withContext
 
 data class StorageInfo(val total: Long, val free: Long, val ramTotal: Long, val ramAvail: Long)
 
+private const val SEEN_PROBLEM = "seen_problem"
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx: Context get() = getApplication()
     private val guard = SafetyGuard(Environment.getExternalStorageDirectory())
     private val trash = Trash(guard)
+
+    private val prefs = app.getSharedPreferences("safesweep", Context.MODE_PRIVATE)
 
     var storageAccess by mutableStateOf(false); private set
     var usageAccess by mutableStateOf(false); private set
@@ -51,7 +57,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var scanning by mutableStateOf(false); private set
     val scanProgress = MutableStateFlow(0 to "")
     var result by mutableStateOf<ScanResult?>(null); private set
-    val selected = mutableStateMapOf<String, Boolean>()
+    var selection by mutableStateOf<Selection?>(null); private set
+    /** Goes up whenever a tick changes. Anything on screen that shows ticks reads this to be redrawn. */
+    var selectionVersion by mutableIntStateOf(0); private set
+    val cleanProgress = MutableStateFlow(0 to 0)
+    var lastProblem by mutableStateOf<LastExit.Problem?>(null); private set
     var cleaning by mutableStateOf(false); private set
     var report by mutableStateOf<CleanReport?>(null)
     private var scanJob: Job? = null
@@ -66,6 +76,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // recycle bin
     var trashEntries by mutableStateOf<List<TrashEntry>>(emptyList()); private set
     var message by mutableStateOf<String?>(null)
+
+    init {
+        viewModelScope.launch {
+            lastProblem = withContext(Dispatchers.IO) {
+                runCatching { LastExit.find(ctx, prefs.getLong(SEEN_PROBLEM, 0)) }.getOrNull()
+            }
+        }
+    }
 
     fun refreshPermissionsAndStats() {
         storageAccess = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
@@ -98,7 +116,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         report = null
         scanning = true
         scanJob = viewModelScope.launch {
-            val r = try { withContext(Dispatchers.IO) {
+            val (r, sel) = try { withContext(Dispatchers.IO) {
                 val pm = ctx.packageManager
                 val installed = runCatching { AppAnalyzer.installedPackageNames(ctx) }.getOrNull()
                 val job = coroutineContext
@@ -113,7 +131,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 ).scan(
                     progress = { n, cur -> scanProgress.value = n to cur },
                     isCancelled = { !job.isActive },
-                )
+                ).let { it to Selection(it.items) }
             } } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -122,8 +140,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             result = r
-            selected.clear()
-            r.items.forEach { selected[it.path] = it.preselected }
+            selection = sel
+            selectionVersion++
             scanning = false
         }
     }
@@ -145,24 +163,45 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         else JunkScanner.ApkVerdict("Newer than the version you have", false)
     }
 
-    fun selectedItems(): List<JunkItem> = result?.items?.filter { selected[it.path] == true }.orEmpty()
+    fun tick(group: Selection.Group, item: JunkItem, ticked: Boolean) {
+        if (cleaning) return
+        group.set(item, ticked); selectionVersion++
+    }
+
+    fun tickAll(group: Selection.Group, ticked: Boolean) {
+        if (cleaning) return
+        group.setAll(ticked); selectionVersion++
+    }
+
+    fun dismissProblem() {
+        lastProblem?.let { prefs.edit().putLong(SEEN_PROBLEM, it.time).apply() }
+        lastProblem = null
+    }
 
     fun clean() {
-        val items = selectedItems()
-        if (items.isEmpty() || cleaning || scanning) return
+        val sel = selection ?: return
+        val scan = result ?: return
+        if (sel.tickedCount == 0 || cleaning || scanning) return
         cleaning = true
+        cleanProgress.value = 0 to sel.tickedCount
         viewModelScope.launch {
-            val rep = withContext(Dispatchers.IO) {
+            val (rep, left, leftSel) = withContext(Dispatchers.IO) {
+                val items = sel.tickedItems()
                 val installed = runCatching { AppAnalyzer.installedPackageNames(ctx) }.getOrDefault(emptySet())
                     .mapTo(HashSet()) { it.lowercase() }
                 // If the list can't be read, treat every app as installed so its folder is left alone.
-                Cleaner(guard, trash, isInstalled = { installed.isEmpty() || it.lowercase() in installed }).clean(items)
+                Cleaner(guard, trash, isInstalled = { installed.isEmpty() || it.lowercase() in installed })
+                    .clean(items) { done, total -> cleanProgress.value = done to total }
+                    .let { rep ->
+                        val failed = rep.failures.mapTo(HashSet()) { it.first.path }
+                        val cleaned = items.mapNotNullTo(HashSet()) { i -> i.path.takeIf { it !in failed } }
+                        val left = scan.copy(items = scan.items.filter { it.path !in cleaned })
+                        Triple(rep, left, Selection(left.items) { it.path in failed })
+                    }
             }
-            val failedPaths = rep.failures.map { it.first.path }.toSet()
-            result = result?.let { r ->
-                r.copy(items = r.items.filter { it.path in failedPaths || selected[it.path] != true })
-            }
-            items.forEach { if (it.path !in failedPaths) selected.remove(it.path) }
+            result = left
+            selection = leftSel
+            selectionVersion++
             report = rep
             cleaning = false
             refreshPermissionsAndStats()
