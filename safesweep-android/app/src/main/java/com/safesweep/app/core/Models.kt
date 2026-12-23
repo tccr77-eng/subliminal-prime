@@ -103,10 +103,7 @@ data class ScanResult(
     val items: List<JunkItem>,
     val filesScanned: Int,
     val durationMs: Long,
-) {
-    fun byCategory(): Map<Category, List<JunkItem>> =
-        items.groupBy { it.category }.toSortedMap(compareBy { it.ordinal })
-}
+)
 
 data class CleanReport(
     val freedNow: Long,

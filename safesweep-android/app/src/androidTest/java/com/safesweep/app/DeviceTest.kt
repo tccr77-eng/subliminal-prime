@@ -11,11 +11,14 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -128,7 +131,42 @@ class DeviceTest {
     }
 
     private fun scrollToChip(label: String) {
-        rule.onNodeWithText(label).performClick(); rule.waitForIdle()
+        rule.onNodeWithText(label).performScrollTo().performClick(); rule.waitForIdle()
+    }
+
+    /** Regression for the freeze on real phones: thousands of results, then tick by tapping like a person. */
+    @Test
+    fun tickingWithThousandsOfResultsStaysResponsive() {
+        repeat(6_000) { i ->
+            File(root, "Download/many/shot$i.pdf").apply {
+                if (i == 0) parentFile!!.mkdirs()
+                writeBytes(byteArrayOf(i.toByte(), (i shr 8).toByte()))
+                setLastModified(System.currentTimeMillis() - 200 * day)
+                made += this
+            }
+        }
+        waitFor("Scan now")
+        rule.onNodeWithText("Scan now").performClick()
+        waitFor("Scan again")
+        scrollTo("Old downloads")
+        val box = { rule.onAllNodes(isToggleable()).onLast() }
+        var worst = 0L
+        repeat(6) {
+            val t = SystemClock.elapsedRealtime()
+            box().performClick(); rule.waitForIdle()
+            worst = maxOf(worst, SystemClock.elapsedRealtime() - t)
+        }
+        box().performClick()
+        waitFor("Clean 6000 items")
+        shot("8-many-ticked")
+        assertTrue("slowest tick took $worst ms", worst < 2_000)
+        rule.onNodeWithText("Clean 6000 items", substring = true).performClick()
+        rule.onAllNodesWithText("Clean").filterToOne(hasAnyAncestor(isDialog())).performClick()
+        waitFor("Cleaning…")
+        shot("9-cleaning")
+        rule.waitUntil(300_000) { File(root, "Download/many").list().isNullOrEmpty() }
+        assertEquals(6_000, Trash(SafetyGuard(root)).list().size)
+        File(root, "Download/many").delete()
     }
 
     /** Moves out of Android/media and back again are the riskiest file operations, so prove them on-device. */

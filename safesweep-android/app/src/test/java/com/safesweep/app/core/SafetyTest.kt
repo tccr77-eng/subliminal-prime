@@ -489,4 +489,40 @@ class SafetyTest {
             root.listFiles()!!.forEach { it.deleteRecursivelySafely() }
         }
     }
+
+    @Test
+    fun selectionMatchesASimpleModel() {
+        val rnd = java.util.Random(7)
+        val items = List(200) { JunkItem(File("/x/$it"), it.toLong(), 0, Category.entries[it % 5], preselected = it % 3 == 0) }
+        val sel = Selection(items)
+        val model = items.filter { it.preselected }.map { it.path }.toMutableSet()
+        repeat(2000) {
+            val g = sel.groups[rnd.nextInt(sel.groups.size)]
+            val on = rnd.nextBoolean()
+            if (rnd.nextInt(20) == 0) {
+                g.setAll(on); g.items.forEach { i -> if (on) model += i.path else model -= i.path }
+            } else {
+                val i = g.items[rnd.nextInt(g.items.size)]
+                g.set(i, on); if (on) model += i.path else model -= i.path
+            }
+            assertEquals(model, sel.tickedItems().map { i -> i.path }.toSet())
+            assertEquals(model.size, sel.tickedCount)
+            assertEquals(items.filter { i -> i.path in model }.sumOf { i -> i.size }, sel.tickedBytes)
+        }
+    }
+
+    /** Regression: ticking a category with thousands of results froze the app until Android closed it. */
+    @Test(timeout = 20_000)
+    fun tickingStaysInstantWithHugeResults() {
+        val items = List(300_000) { JunkItem(File("/storage/emulated/0/a/b/c/IMG-$it.jpg"), 1, 0, Category.entries[it % 6]) }
+        val sel = Selection(items)
+        val start = System.nanoTime()
+        repeat(1000) {
+            val g = sel.groups[it % 6]
+            g.setAll(it % 2 == 0); g.set(g.items[it], it % 3 == 0)
+            sel.tickedCount; sel.tickedBytes
+        }
+        val ms = (System.nanoTime() - start) / 1_000_000
+        assertTrue("1000 ticks took $ms ms", ms < 1000)
+    }
 }
