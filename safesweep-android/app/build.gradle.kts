@@ -12,6 +12,7 @@ android {
         applicationId = "com.safesweep.app"
         minSdk = 26
         targetSdk = 35
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         versionCode = 100 + (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toInt()
         versionName = "1.1.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
     }
@@ -65,4 +66,12 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     testImplementation("junit:junit:4.13.2")
+
+    // On-device test (emulator in CI). None of this ends up in the release app.
+    androidTestImplementation(composeBom)
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

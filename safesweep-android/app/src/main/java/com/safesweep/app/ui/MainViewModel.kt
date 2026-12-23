@@ -76,9 +76,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val mi = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
         storage = StorageInfo(st.totalBytes, st.availableBytes, mi.totalMem, mi.availMem)
-        refreshTips()
+        // Coming back from an uninstall or App info screen: the app list may have changed.
+        if (apps != null) loadApps() else refreshTips()
         if (storageAccess) viewModelScope.launch {
-            withContext(Dispatchers.IO) { trash.purgeExpired() }
+            withContext(Dispatchers.IO) { runCatching { trash.purgeExpired() } }
             loadTrash()
         }
     }
@@ -93,7 +94,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun scan() {
-        if (scanning || !storageAccess) return
+        if (scanning || cleaning || !storageAccess) return
         report = null
         scanning = true
         scanJob = viewModelScope.launch {
@@ -148,7 +149,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clean() {
         val items = selectedItems()
-        if (items.isEmpty() || cleaning) return
+        if (items.isEmpty() || cleaning || scanning) return
         cleaning = true
         viewModelScope.launch {
             val rep = withContext(Dispatchers.IO) {

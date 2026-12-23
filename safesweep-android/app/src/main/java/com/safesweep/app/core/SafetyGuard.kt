@@ -75,6 +75,10 @@ class SafetyGuard(storageRoot: File) {
         if (first == Trash.DIR_NAME.lowercase()) return "is inside the recycle bin"
 
         if (CHAT_BACKUP_RE.containsMatchIn(parts.last())) return "is a chat backup"
+        val lower = parts.map { it.lowercase() }
+        val chatRoot = lower.indexOfFirst { it.startsWith("whatsapp") }
+        if (chatRoot >= 0 && lower.drop(chatRoot + 1).any { it == "databases" || it == "backups" })
+            return "is in a chat backup folder"
 
         if (first == "android") {
             if (scope == Scope.CHAT_MEDIA && chatFileKind(parts) != null &&

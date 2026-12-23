@@ -262,7 +262,7 @@ private fun ScanCard(vm: MainViewModel) {
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Spacer(Modifier.height(8.dp))
-                Button(onClick = { vm.scan() }, modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = { vm.scan() }, enabled = !vm.cleaning, modifier = Modifier.fillMaxWidth()) {
                     Text(if (vm.result == null) "Scan now" else "Scan again")
                 }
             }

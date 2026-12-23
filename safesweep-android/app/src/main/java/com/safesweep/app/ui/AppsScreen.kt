@@ -27,7 +27,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.safesweep.app.core.AppAnalyzer
 import com.safesweep.app.core.AppInfo
 import com.safesweep.app.core.formatBytes
 
@@ -50,7 +49,7 @@ fun AppsScreen(vm: MainViewModel, modifier: Modifier, filter: Int, onFilter: (In
         FILTER_UNUSED -> if (!vm.usageAccess) emptyList() else apps.filter { it.isUnused(now) }
             .sortedByDescending { it.appBytes + it.dataBytes + it.cacheBytes }
         FILTER_BACKGROUND -> apps.filter { it.isBusyInBackground }.sortedByDescending { it.backgroundMs }
-        else -> apps.filter { it.isSystem && AppAnalyzer.hasLauncherEntry(ctx.packageManager, it.packageName) }
+        else -> apps.filter { it.isSystem && it.hasLauncherEntry }
             .sortedBy { it.label.lowercase() }
     }
 

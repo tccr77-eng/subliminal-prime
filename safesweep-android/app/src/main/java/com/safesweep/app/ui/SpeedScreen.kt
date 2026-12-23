@@ -40,7 +40,8 @@ fun SpeedScreen(vm: MainViewModel, modifier: Modifier, onClean: () -> Unit, onAp
         item {
             val todo = vm.tips.count { !it.ok }
             Text(
-                if (todo == 0) "Nothing is holding your phone back" else "$todo thing(s) worth a look",
+                if (vm.tips.isEmpty()) "Checking…"
+                else if (todo == 0) "Nothing is holding your phone back" else "$todo thing(s) worth a look",
                 style = MaterialTheme.typography.titleLarge,
             )
         }

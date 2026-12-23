@@ -431,4 +431,62 @@ class SafetyTest {
         assertFalse(SpeedAdvisor.isLowOnSpace(512 * gb, 25 * gb))
         assertTrue(SpeedAdvisor.isLowOnSpace(64 * gb, 8 * gb))
     }
+
+    @Test
+    fun oddFileNamesSurviveTheBin() {
+        val names = listOf("two\nlines.apk", "emoji 😀 & 'quotes'.apk", "ünïcode.apk", "  spaces  .apk")
+        val originals = names.map { file("Download/$it", 50, ageDays = 3) }
+        assertEquals(names.size, cleaner().clean(scan().items).itemsDone)
+        val trash = Trash(guard)
+        trash.list().forEach { assertNull(trash.restore(it)) }
+        originals.forEach { assertTrue(it.name, it.exists()) }
+    }
+
+    @Test
+    fun oneFailingItemDoesNotStopTheRest() {
+        file("Android/media/com.gone.app/x.jpg")
+        val apk = file("Download/a.apk", ageDays = 3)
+        val rep = cleaner { error("lookup failed") }.clean(scan().items)
+        assertEquals(1, rep.itemsDone)
+        assertEquals(1, rep.failures.size)
+        assertFalse(apk.exists())
+        assertTrue(File(root, "Android/media/com.gone.app/x.jpg").exists())
+    }
+
+    /** Random storage trees, everything ticked: nothing off limits may change and nothing may be lost. */
+    @Test
+    fun randomTreesNeverLoseProtectedOrUniqueContent() {
+        val rnd = java.util.Random(42)
+        val dirs = listOf("Download", "Documents/Work", "DCIM/Camera", "DCIM/.thumbnails", "Pictures/Screenshots",
+            ".hidden", "Android/data/com.app/files", "Android/obb/com.game", "Android/media/com.app",
+            "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images", "Android/media/com.whatsapp/WhatsApp/Databases",
+            "WhatsApp/Databases", "Music")
+        val names = listOf("a.jpg", "b.tmp", "c.log", "d.apk", "e.zip", "f.crdownload", ".nomedia", "g.db.crypt15", ".x")
+        repeat(40) {
+            val made = HashMap<File, Int>()
+            repeat(60) {
+                val f = File(root, "${dirs[rnd.nextInt(dirs.size)]}/${rnd.nextInt(4)}${names[rnd.nextInt(names.size)]}"
+                    .let { p -> if (p.endsWith(".nomedia")) p.replace(Regex("\\d\\.nomedia$"), ".nomedia") else p })
+                f.parentFile!!.mkdirs()
+                f.writeBytes(ByteArray(600 * 1024) { 0 }.also { b -> b[0] = rnd.nextInt(5).toByte() })
+                f.setLastModified(now - rnd.nextInt(400) * day)
+                made[f] = f.readBytes().contentHashCode()
+            }
+            cleaner().clean(scan(setOf("com.app", "com.whatsapp", "com.game")).items)
+            for ((f, _) in made) {
+                val rel = f.relativeTo(root).path
+                if (rel.startsWith(".hidden") || rel.startsWith("Android/data") || rel.startsWith("Android/obb") ||
+                    rel.startsWith("Android/media/com.app") || rel.contains("Databases") ||
+                    rel.endsWith(".crypt15") || rel.endsWith(".nomedia")
+                ) assertTrue("lost $rel", f.exists())
+            }
+            val trash = Trash(guard)
+            trash.list().forEach { assertNull(trash.restore(it)) }
+            for ((f, h) in made) if (!f.path.contains(".thumbnails")) {
+                assertTrue("not restorable: $f", f.exists())
+                assertEquals(f.path, h, f.readBytes().contentHashCode())
+            }
+            root.listFiles()!!.forEach { it.deleteRecursivelySafely() }
+        }
+    }
 }

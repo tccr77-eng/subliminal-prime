@@ -36,6 +36,7 @@ data class AppInfo(
     val backgroundMs: Long = 0,
     /** Keyboards, launchers, accessibility tools etc. work without ever being "opened". */
     val worksUnopened: Boolean = false,
+    val hasLauncherEntry: Boolean = true,
 ) {
     fun isUnused(now: Long, days: Int = 30): Boolean {
         val cutoff = now - days * 24L * 3600 * 1000
@@ -142,8 +143,10 @@ object AppAnalyzer {
         val backgroundMap: Map<String, Long> = if (usage && Build.VERSION.SDK_INT >= 29) {
             val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
             runCatching {
-                usm.queryAndAggregateUsageStats(now - 7L * 24 * 3600 * 1000, now)
-                    .mapValues { it.value.totalTimeForegroundServiceUsed }
+                // Daily figures only: the aggregate query can mix in longer periods and overstate the week.
+                usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 7L * 24 * 3600 * 1000, now)
+                    .groupBy { it.packageName }
+                    .mapValues { (_, days) -> days.sumOf { it.totalTimeForegroundServiceUsed } }
             }.getOrDefault(emptyMap())
         } else emptyMap()
         val unopened = worksUnopened(ctx)
@@ -157,6 +160,7 @@ object AppAnalyzer {
             val stats = if (usage) runCatching {
                 ssm.queryStatsForPackage(StorageManager.UUID_DEFAULT, ai.packageName, user)
             }.getOrNull() else null
+            val launcher = hasLauncherEntry(pm, ai.packageName)
             val installedAt = runCatching {
                 @Suppress("DEPRECATION")
                 pm.getPackageInfo(ai.packageName, 0).firstInstallTime
@@ -171,11 +175,12 @@ object AppAnalyzer {
                 lastUsed = lastUsedMap[ai.packageName] ?: 0L,
                 installedAt = installedAt,
                 backgroundMs = backgroundMap[ai.packageName] ?: 0L,
-                worksUnopened = ai.packageName in unopened || !hasLauncherEntry(pm, ai.packageName),
+                worksUnopened = ai.packageName in unopened || !launcher,
+                hasLauncherEntry = launcher,
             )
         }
     }
 
-    fun hasLauncherEntry(pm: PackageManager, pkg: String): Boolean =
+    private fun hasLauncherEntry(pm: PackageManager, pkg: String): Boolean =
         pm.getLaunchIntentForPackage(pkg) != null
 }

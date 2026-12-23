@@ -31,34 +31,39 @@ class Cleaner(
 
         ordered.forEachIndexed { index, item ->
             progress(index, items.size)
-            val f = item.file
-            val reason = guard.checkDeletable(f, item.category.scope)
-            when {
-                reason != null -> failures += item to "Skipped: $reason"
-                !Files.exists(f.toPath(), LinkOption.NOFOLLOW_LINKS) -> failures += item to "Already gone"
-                item.isDirectory != f.isDirectory -> failures += item to "Skipped: changed since scan"
-                !item.isDirectory && (f.length() != item.size || f.lastModified() != item.lastModified) ->
-                    failures += item to "Skipped: changed since scan"
+            // One awkward file must never stop the rest or crash the app.
+            try {
+                val f = item.file
+                val reason = guard.checkDeletable(f, item.category.scope)
+                when {
+                    reason != null -> failures += item to "Skipped: $reason"
+                    !Files.exists(f.toPath(), LinkOption.NOFOLLOW_LINKS) -> failures += item to "Already gone"
+                    item.isDirectory != f.isDirectory -> failures += item to "Skipped: changed since scan"
+                    !item.isDirectory && (f.length() != item.size || f.lastModified() != item.lastModified) ->
+                        failures += item to "Skipped: changed since scan"
 
-                item.category == Category.DUPLICATES && !keeperIntact(item) ->
-                    failures += item to "Skipped: the copy to keep has changed or gone"
-                item.category == Category.LEFTOVER_APP_FOLDERS && isInstalled(f.name) ->
-                    failures += item to "Skipped: this app is installed"
+                    item.category == Category.DUPLICATES && !keeperIntact(item) ->
+                        failures += item to "Skipped: the copy to keep has changed or gone"
+                    item.category == Category.LEFTOVER_APP_FOLDERS && isInstalled(f.name) ->
+                        failures += item to "Skipped: this app is installed"
 
-                item.category == Category.EMPTY_FOLDERS -> {
-                    if (f.listFiles()?.isEmpty() == true && f.delete()) done++
-                    else failures += item to "Skipped: folder is no longer empty"
+                    item.category == Category.EMPTY_FOLDERS -> {
+                        if (f.listFiles()?.isEmpty() == true && f.delete()) done++
+                        else failures += item to "Skipped: folder is no longer empty"
+                    }
+
+                    item.category.useTrash -> {
+                        val err = trash.moveIn(f)
+                        if (err == null) { trashed += item.size; done++ } else failures += item to err
+                    }
+
+                    else -> { // regenerable cache files only (thumbnails)
+                        if (f.isFile && f.delete()) { freed += item.size; done++ }
+                        else failures += item to "Could not delete"
+                    }
                 }
-
-                item.category.useTrash -> {
-                    val err = trash.moveIn(f)
-                    if (err == null) { trashed += item.size; done++ } else failures += item to err
-                }
-
-                else -> { // regenerable cache files only (thumbnails)
-                    if (f.isFile && f.delete()) { freed += item.size; done++ }
-                    else failures += item to "Could not delete"
-                }
+            } catch (e: Exception) {
+                failures += item to "Skipped: ${e.javaClass.simpleName}"
             }
         }
         progress(items.size, items.size)

@@ -62,14 +62,16 @@ class Trash(private val guard: SafetyGuard) {
         return children.filter { it.isDirectory && !guard.isSymlink(it) }.mapNotNull { e ->
             // If the record is unreadable, still show the item (restoring to Download) so it can't be
             // stuck in the bin, invisible and using space.
-            val lines = runCatching { File(e, ORIGIN_FILE).readLines() }.getOrDefault(emptyList())
+            val record = runCatching { File(e, ORIGIN_FILE).readText().removeSuffix("\n") }.getOrDefault("")
+            // The path is everything before the last line: a file name may itself contain a line break.
+            val origin = record.substringBeforeLast('\n', "")
             val payload = File(e, "payload").listFiles()?.firstOrNull() ?: return@mapNotNull null
             TrashEntry(
                 entryDir = e,
                 payload = payload,
-                originalPath = lines.getOrNull(0)?.takeIf { it.isNotBlank() }
+                originalPath = origin.takeIf { it.isNotBlank() }
                     ?: File(guard.root, "Download/${payload.name}").path,
-                trashedAt = lines.getOrNull(1)?.toLongOrNull() ?: e.name.substringBefore('_').toLongOrNull() ?: e.lastModified(),
+                trashedAt = record.substringAfterLast('\n').toLongOrNull() ?: e.name.substringBefore('_').toLongOrNull() ?: e.lastModified(),
                 size = sizeOf(payload, guard),
                 isDirectory = payload.isDirectory,
             )
