@@ -38,7 +38,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -191,7 +190,7 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
                     if (vm.cleaning) {
                         CircularProgressIndicator(Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
-                        val (done, total) = vm.cleanProgress.collectAsState().value
+                        val (done, total) = vm.cleanProgress
                         Text("Cleaning… $done of $total")
                     } else Text("Clean $tickedCount items (${formatBytes(tickedBytes)})")
                 }
@@ -274,7 +273,7 @@ private fun StorageCard(info: StorageInfo?) {
 
 @Composable
 private fun ScanCard(vm: MainViewModel) {
-    val progress by vm.scanProgress.collectAsState()
+    val progress = vm.scanProgress
     Card {
         Column(Modifier.padding(16.dp).fillMaxWidth()) {
             if (vm.scanning) {
