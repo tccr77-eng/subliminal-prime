@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 100 + (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toInt()
-        versionName = "1.1.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
+        versionCode = 200 + (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toInt()
+        versionName = "1.2.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
     }
 
     // A fixed, non-secret signing key (standard Android debug passwords) so every
@@ -70,8 +70,8 @@ dependencies {
     // On-device test (emulator in CI). None of this ends up in the release app.
     androidTestImplementation(composeBom)
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
-    androidTestImplementation("androidx.test:runner:1.6.2")
-    androidTestImplementation("androidx.test.ext:junit:1.2.1")
-    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

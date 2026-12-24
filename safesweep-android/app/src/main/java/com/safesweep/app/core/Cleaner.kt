@@ -42,7 +42,7 @@ class Cleaner(
                     !item.isDirectory && (f.length() != item.size || f.lastModified() != item.lastModified) ->
                         failures += item to "Skipped: changed since scan"
 
-                    item.category == Category.DUPLICATES && !keeperIntact(item) ->
+                    item.category in NEEDS_KEEPER && !keeperIntact(item) ->
                         failures += item to "Skipped: the copy to keep has changed or gone"
                     item.category == Category.LEFTOVER_APP_FOLDERS && isInstalled(f.name) ->
                         failures += item to "Skipped: this app is installed"
@@ -68,6 +68,10 @@ class Cleaner(
         }
         progress(items.size, items.size)
         return CleanReport(freed, trashed, done, failures)
+    }
+
+    private companion object {
+        val NEEDS_KEEPER = setOf(Category.DUPLICATES, Category.SIMILAR_PHOTOS)
     }
 
     private fun keeperIntact(item: JunkItem): Boolean {

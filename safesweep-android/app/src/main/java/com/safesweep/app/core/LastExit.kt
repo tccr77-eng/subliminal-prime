@@ -15,13 +15,15 @@ object LastExit {
         if (Build.VERSION.SDK_INT < 30) return null
         val exits = ctx.getSystemService(ActivityManager::class.java)
             .getHistoricalProcessExitReasons(ctx.packageName, 0, 10)
+        // Android 17 closes apps over a memory limit: reason 17 from 17 QPR2, "other" plus this text before that.
+        fun overMemory(e: ApplicationExitInfo) = e.reason == 17 || e.description.orEmpty().contains("MemoryLimiter")
         val exit = exits.firstOrNull {
-            it.timestamp > newerThan && it.reason in setOf(
+            it.timestamp > newerThan && (overMemory(it) || it.reason in setOf(
                 ApplicationExitInfo.REASON_ANR, ApplicationExitInfo.REASON_CRASH,
                 ApplicationExitInfo.REASON_CRASH_NATIVE, ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
-            )
+            ))
         } ?: return null
-        val summary = when (exit.reason) {
+        val summary = if (overMemory(exit)) "it used too much memory" else when (exit.reason) {
             ApplicationExitInfo.REASON_ANR -> "it stopped responding"
             ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "it was using too much power or memory"
             else -> "it hit an error"

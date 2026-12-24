@@ -22,6 +22,8 @@ class JunkScanner(
     private val installedPackages: Set<String>?,
     private val now: Long = System.currentTimeMillis(),
     private val config: Config = Config(),
+    /** Looks at one photo, or null to skip the (slower) photo checks. */
+    private val photoCheck: ((File) -> PhotoInfo?)? = null,
     /** Describes an APK. By default nothing is known about it, so it is listed but not pre-ticked. */
     private val apkVerdict: (File) -> ApkVerdict = { ApkVerdict(null, false) },
 ) {
@@ -40,6 +42,8 @@ class JunkScanner(
         val preselectThumbnails: Boolean = false,
         val duplicateMinBytes: Long = 512L * 1024,
         val duplicateMaxBytes: Long = 2L * 1024 * 1024 * 1024,
+        val photoMinBytes: Long = 100L * 1024,
+        val similarWindowMs: Long = 2 * 60 * 1000L,
         val maxDepth: Int = 30,
     )
 
@@ -48,6 +52,7 @@ class JunkScanner(
     private val files = ArrayList<Entry>()
     private val emptyDirs = ArrayList<File>()
     private var scanned = 0
+    private val usage = HashMap<String, Long>()
 
     fun scan(
         progress: (filesScanned: Int, current: String) -> Unit = { _, _ -> },
@@ -121,7 +126,9 @@ class JunkScanner(
 
         // ---- duplicates: same size -> same first 64 KB -> same full SHA-256 --------------
         progress(scanned, "Checking for duplicates…")
+        val inDuplicateSet = HashSet<String>()
         for (group in findDuplicates(dupCandidates, isCancelled)) {
+            group.mapTo(inDuplicateSet) { it.file.path }
             val keeper = group.sortedWith(
                 compareByDescending<Entry> { isCameraFolder(it.rel.lowercase()) }
                     .thenBy { it.mtime }
@@ -135,6 +142,8 @@ class JunkScanner(
                     note = "Copy of ${keeper.rel}", keeper = Keeper(keeper.file, keeper.size, keeper.mtime))
             }
         }
+        if (isCancelled()) return ScanResult(emptyList(), scanned, 0)
+        if (photoCheck != null) checkPhotos(photoCheck, inDuplicateSet, provisional, items, progress, isCancelled)
         if (isCancelled()) return ScanResult(emptyList(), scanned, 0)
         items += provisional.values
 
@@ -175,7 +184,58 @@ class JunkScanner(
             guard.checkDeletable(it.file, it.category.scope) == null
         }.sortedByDescending { it.size }
 
-        return ScanResult(safe, scanned, System.currentTimeMillis() - start)
+        return ScanResult(safe, scanned, System.currentTimeMillis() - start,
+            usage.filter { it.value > 0 }.toList().sortedByDescending { it.second })
+    }
+
+    private fun count(name: String, size: Long) {
+        val kind = KINDS[name.substringAfterLast('.', "").lowercase()] ?: "Other files"
+        usage[kind] = (usage[kind] ?: 0) + size
+    }
+
+    /**
+     * Photos only match others taken moments apart, so different scenes that merely look alike never do.
+     * Anything in a duplicate set is left out: its kept copy must not be offered again here.
+     */
+    private fun checkPhotos(
+        check: (File) -> PhotoInfo?, skip: Set<String>, provisional: MutableMap<String, JunkItem>,
+        out: MutableList<JunkItem>, progress: (Int, String) -> Unit, isCancelled: () -> Boolean,
+    ) {
+        val photos = files.filter {
+            val rel = it.rel.lowercase()
+            it.size >= config.photoMinBytes && it.file.path !in skip && !it.file.name.startsWith(".") &&
+                isCameraFolder(rel) && !isScreenshot(rel) && !isInHiddenDir(rel) && !isThumbnailPath(rel) &&
+                rel.substringAfterLast('.', "") in PHOTO_EXT
+        }.sortedBy { it.mtime }
+        var set = ArrayList<Pair<Entry, PhotoInfo>>()
+        fun finishSet() {
+            if (set.size > 1) {
+                val keep = set.maxBy { it.first.size }.first
+                provisional.remove(keep.file.path)
+                for ((e, _) in set) if (e !== keep) {
+                    provisional.remove(e.file.path)
+                    out += JunkItem(e.file, e.size, e.mtime, Category.SIMILAR_PHOTOS,
+                        note = "Like ${keep.file.name}", keeper = Keeper(keep.file, keep.size, keep.mtime))
+                }
+            } else set.firstOrNull()?.let { (e, info) ->
+                PhotoCheck.problem(info)?.let { why ->
+                    provisional.remove(e.file.path)
+                    out += JunkItem(e.file, e.size, e.mtime, Category.POOR_PHOTOS, note = why)
+                }
+            }
+            set = ArrayList()
+        }
+        photos.forEachIndexed { i, e ->
+            if (isCancelled()) return
+            if (i % 5 == 0) progress(scanned, "Looking at photo ${i + 1} of ${photos.size}")
+            val info = check(e.file) ?: return@forEachIndexed
+            val first = set.firstOrNull()
+            // Compared with the first of the set, so a slowly changing scene can't chain together.
+            if (first != null && (e.mtime - first.first.mtime > config.similarWindowMs ||
+                    !PhotoCheck.looksSame(first.second, info))) finishSet()
+            set += e to info
+        }
+        finishSet()
     }
 
     private fun walkChat(
@@ -192,6 +252,7 @@ class JunkScanner(
             if (!c.isFile) continue
             scanned++
             if (scanned % 200 == 0) progress(scanned, childRel)
+            count(c.name, c.length())
             val kind = SafetyGuard.chatFileKind(childRel.split('/')) ?: continue
             val size = c.length()
             val mtime = c.lastModified()
@@ -227,6 +288,7 @@ class JunkScanner(
                 empty = false
                 if (!c.isFile) continue
                 files += Entry(c, childRel, c.length(), c.lastModified())
+                count(c.name, files.last().size)
                 scanned++
                 if (scanned % 200 == 0) progress(scanned, childRel)
             }
@@ -273,6 +335,14 @@ class JunkScanner(
         val APK_EXT = setOf("apk", "apks", "xapk", "apkm")
         val TEMP_EXT = setOf("tmp", "temp", "log", "dmp", "hprof")
         val PARTIAL_EXT = setOf("crdownload", "opdownload", "part", "partial")
+        private val PHOTO_EXT = setOf("jpg", "jpeg", "heic", "heif", "webp")
+        private val KINDS = HashMap<String, String>().apply {
+            for (e in listOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "dng", "bmp")) put(e, "Photos & pictures")
+            for (e in listOf("mp4", "mkv", "mov", "3gp", "webm", "avi", "m4v")) put(e, "Videos")
+            for (e in listOf("mp3", "m4a", "aac", "opus", "ogg", "wav", "flac", "amr")) put(e, "Music & audio")
+            for (e in listOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "epub")) put(e, "Documents")
+            for (e in listOf("zip", "rar", "7z", "gz", "tar", "apk", "apks", "xapk", "apkm")) put(e, "Zips & installers")
+        }
         private val THUMB_EXT = setOf("jpg", "jpeg", "png", "webp")
         private val MEDIASTORE_RE = Regex("^\\.(pending|trashed)-(\\d+)-(.+)$")
         private val THUMB_RE = Regex("^(dcim|pictures|movies|music)/\\.thumbnails/.+")

@@ -525,4 +525,56 @@ class SafetyTest {
         val ms = (System.nanoTime() - start) / 1_000_000
         assertTrue("1000 ticks took $ms ms", ms < 1000)
     }
+
+    // ---------------------------------------------------------------- photos
+
+    private fun picture(seed: Int, noise: Int = 0): IntArray {
+        val r = java.util.Random(seed.toLong()); val blocks = IntArray(256) { 40 + r.nextInt(170) }
+        val n = java.util.Random(99)
+        return IntArray(128 * 128) { i ->
+            (blocks[i / 128 / 8 * 16 + i % 128 / 8] + if (noise > 0) n.nextInt(noise) else 0).coerceIn(0, 255)
+        }
+    }
+
+    @Test
+    fun photoMathsTellsPicturesApart() {
+        val a = PhotoCheck.analyse(picture(1), 128, 128)
+        assertTrue(PhotoCheck.looksSame(a, PhotoCheck.analyse(picture(1, noise = 6), 128, 128)))
+        repeat(200) { assertFalse(PhotoCheck.looksSame(a, PhotoCheck.analyse(picture(it + 2), 128, 128))) }
+        assertNull(PhotoCheck.problem(a))
+        assertEquals("Almost black", PhotoCheck.problem(PhotoCheck.analyse(IntArray(128 * 128) { 3 }, 128, 128)))
+        assertEquals("Almost white", PhotoCheck.problem(PhotoCheck.analyse(IntArray(128 * 128) { 252 }, 128, 128)))
+        assertEquals("Very blurry",
+            PhotoCheck.problem(PhotoCheck.analyse(IntArray(128 * 128) { 60 + it % 128 / 2 }, 128, 128)))
+    }
+
+    @Test
+    fun similarPhotosKeepTheBestAndNeverCrossTimeOrDuplicates() {
+        fun photo(name: String, kb: Int, secondsAgo: Long, fill: Int) = file(name, kb * 1024, content = fill.toByte())
+            .also { it.setLastModified(now - 10 * day - secondsAgo * 1000) }
+        photo("DCIM/Camera/burst1.jpg", 200, 100, 1)
+        photo("DCIM/Camera/burst2.jpg", 300, 99, 2)          // biggest: kept
+        photo("DCIM/Camera/burst3.jpg", 250, 98, 3)
+        photo("DCIM/Camera/later.jpg", 210, -3600, 4)        // same look, an hour later
+        photo("DCIM/Camera/dark.jpg", 220, 90000, 5)
+        photo("DCIM/Camera/dupA.jpg", 600, 200000, 6)
+        photo("Documents/dupB.jpg", 600, 200000, 6)
+        photo("DCIM/Camera/nearDup.jpg", 700, 199999, 7)     // looks like dupA, which must not be offered
+        val same = PhotoCheck.analyse(picture(1), 128, 128)
+        val dark = PhotoCheck.analyse(IntArray(128 * 128) { 3 }, 128, 128)
+        val r = JunkScanner(guard, setOf("a.b"), now, photoCheck = { if (it.name == "dark.jpg") dark else same }).scan()
+        assertEquals(listOf("DCIM/Camera/burst1.jpg", "DCIM/Camera/burst3.jpg"), paths(r, Category.SIMILAR_PHOTOS))
+        assertEquals(listOf("DCIM/Camera/dark.jpg"), paths(r, Category.POOR_PHOTOS))
+        assertTrue(r.items.none { it.preselected })
+        cleaner().clean(r.items)
+        assertTrue(File(root, "DCIM/Camera/burst2.jpg").exists())
+        assertTrue(File(root, "DCIM/Camera/dupA.jpg").exists())
+    }
+
+    @Test
+    fun usageAddsUpToEverythingScanned() {
+        file("DCIM/Camera/a.jpg", 1000); file("Movies/b.mp4", 5000); file("Documents/c.pdf", 300); file("x.bin", 7)
+        assertEquals(listOf("Videos" to 5000L, "Photos & pictures" to 1000L, "Documents" to 300L, "Other files" to 7L),
+            scan().usage)
+    }
 }
