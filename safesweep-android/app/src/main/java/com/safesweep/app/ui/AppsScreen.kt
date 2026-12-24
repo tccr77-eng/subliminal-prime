@@ -34,7 +34,8 @@ private const val DAY = 24L * 3600 * 1000
 const val FILTER_CACHES = 0
 const val FILTER_UNUSED = 1
 const val FILTER_BACKGROUND = 2
-private val FILTERS = listOf("Biggest caches", "Unused 30+ days", "Busy in background", "Pre-installed")
+const val FILTER_BIGGEST = 3
+private val FILTERS = listOf("Biggest caches", "Unused 30+ days", "Busy in background", "Biggest apps", "Pre-installed")
 
 @Composable
 fun AppsScreen(vm: MainViewModel, modifier: Modifier, filter: Int, onFilter: (Int) -> Unit) {
@@ -49,6 +50,7 @@ fun AppsScreen(vm: MainViewModel, modifier: Modifier, filter: Int, onFilter: (In
         FILTER_UNUSED -> if (!vm.usageAccess) emptyList() else apps.filter { it.isUnused(now) }
             .sortedByDescending { it.appBytes + it.dataBytes + it.cacheBytes }
         FILTER_BACKGROUND -> apps.filter { it.isBusyInBackground }.sortedByDescending { it.backgroundMs }
+        FILTER_BIGGEST -> apps.filter { !it.isSystem }.sortedByDescending { it.appBytes + it.dataBytes + it.cacheBytes }
         else -> apps.filter { it.isSystem && it.hasLauncherEntry }
             .sortedBy { it.label.lowercase() }
     }
@@ -91,6 +93,7 @@ fun AppsScreen(vm: MainViewModel, modifier: Modifier, filter: Int, onFilter: (In
                     FILTER_BACKGROUND -> "Apps that kept working off-screen for over an hour in the last 7 days. " +
                         "Fine for music, maps or fitness. For anything else, open App info → Battery → Restricted. " +
                         "Don't restrict messaging or alarm apps, or their alerts may arrive late."
+                    FILTER_BIGGEST -> "Every app you installed, biggest first. Uninstalling also removes that app's data."
                     else -> "Apps that came with the phone. If you never use one, open App info and tap Disable " +
                         "(if offered). Android only offers Disable for apps that are safe to switch off, and you " +
                         "can re-enable them any time. SafeSweep never removes these itself."
@@ -127,7 +130,7 @@ fun AppsScreen(vm: MainViewModel, modifier: Modifier, filter: Int, onFilter: (In
                         TextButton(onClick = { ctx.openAppInfo(app.packageName) }) {
                             Text(if (filter == FILTER_CACHES) "Clear cache…" else "App info")
                         }
-                        if (filter == FILTER_UNUSED && !app.isSystem) {
+                        if ((filter == FILTER_UNUSED || filter == FILTER_BIGGEST) && !app.isSystem) {
                             OutlinedButton(onClick = { ctx.requestUninstall(app.packageName) }) { Text("Uninstall…") }
                         }
                     }

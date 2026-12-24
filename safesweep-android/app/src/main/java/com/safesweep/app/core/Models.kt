@@ -60,6 +60,17 @@ enum class Category(
         "Byte-for-byte identical copies (verified by SHA-256). One copy of each is always kept and never listed.",
         selectedByDefault = false, useTrash = true,
     ),
+    SIMILAR_PHOTOS(
+        "Similar photos",
+        "Near-identical shots taken within two minutes of each other. The biggest file of each set is kept and " +
+            "not listed. Tap a picture to compare before cleaning.",
+        selectedByDefault = false, useTrash = true,
+    ),
+    POOR_PHOTOS(
+        "Poor-quality photos",
+        "Photos that look very blurry, almost black or almost white. The check can be wrong, so look first.",
+        selectedByDefault = false, useTrash = true,
+    ),
     OLD_DOWNLOADS(
         "Old downloads",
         "Files in Download not changed for 90+ days. Your files — review before cleaning.",
@@ -91,7 +102,7 @@ data class JunkItem(
     val note: String? = null,
     /** Ticked after a scan. Usually the category default, but some items are judged one by one. */
     val preselected: Boolean = category.selectedByDefault,
-    /** For duplicates: the identical copy that stays. Re-checked before this one is removed. */
+    /** For duplicates and similar photos: the one that stays. Re-checked before this one is removed. */
     val keeper: Keeper? = null,
 ) {
     val path: String get() = file.path
@@ -103,6 +114,8 @@ data class ScanResult(
     val items: List<JunkItem>,
     val filesScanned: Int,
     val durationMs: Long,
+    /** Space used by each kind of file the scan could see, biggest first. */
+    val usage: List<Pair<String, Long>> = emptyList(),
 )
 
 data class CleanReport(

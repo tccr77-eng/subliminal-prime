@@ -6,9 +6,16 @@ import android.os.Build
 import android.os.storage.StorageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,6 +41,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TriStateCheckbox
@@ -41,10 +49,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.state.ToggleableState
@@ -55,9 +71,15 @@ import androidx.compose.ui.unit.dp
 import com.safesweep.app.core.Category
 import com.safesweep.app.core.JunkItem
 import com.safesweep.app.core.LastExit
+import com.safesweep.app.core.Photos
 import com.safesweep.app.core.Selection
 import com.safesweep.app.core.Trash
 import com.safesweep.app.core.formatBytes
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.DateFormat
+import java.util.Date
 
 private const val MAX_ROWS_PER_CATEGORY = 300
 
@@ -67,6 +89,7 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
     val expanded = remember { mutableStateMapOf<Category, Boolean>() }
     var confirm by remember { mutableStateOf(false) }
     var confirmEmpty by remember { mutableStateOf(false) }
+    var preview by remember { mutableStateOf<JunkItem?>(null) }
     val legacyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         vm.refreshPermissionsAndStats()
     }
@@ -151,7 +174,7 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
                     }
                     if (expanded[cat] == true) {
                         items(list.take(MAX_ROWS_PER_CATEGORY), key = { it.path }) { item ->
-                            ItemRow(item, checked = version >= 0 && group.isTicked(item)) { vm.tick(group, item, it) }
+                            ItemRow(item, checked = version >= 0 && group.isTicked(item), onPreview = { preview = item }) { vm.tick(group, item, it) }
                         }
                         if (list.size > MAX_ROWS_PER_CATEGORY) item {
                             Text(
@@ -177,6 +200,9 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
                 }
             }
 
+            if (vm.storageAccess) item { AutoTidyCard(vm) }
+            if (result != null && result.usage.isNotEmpty() && !vm.scanning) item { UsageCard(result.usage) }
+
             item { SafetyCard() }
         }
 
@@ -198,6 +224,7 @@ fun CleanScreen(vm: MainViewModel, modifier: Modifier) {
         }
     }
 
+    preview?.let { PreviewDialog(it) { preview = null } }
     if (confirmEmpty) EmptyBinDialog(vm) { confirmEmpty = false }
 
     if (confirm) {
@@ -291,6 +318,9 @@ private fun ScanCard(vm: MainViewModel) {
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Spacer(Modifier.height(8.dp))
+                SwitchRow("Also check photos (slower)", "Finds similar, blurry and very dark shots.",
+                    vm.checkPhotos) { vm.checkPhotos = it }
+                Spacer(Modifier.height(8.dp))
                 Button(onClick = { vm.scan() }, enabled = !vm.cleaning, modifier = Modifier.fillMaxWidth()) {
                     Text(if (vm.result == null) "Scan now" else "Scan again")
                 }
@@ -318,7 +348,9 @@ private fun CategoryHeader(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.clickable(onClick = onToggleExpand).padding(end = 12.dp),
             ) {
-                TriStateCheckbox(state = state, onClick = {
+                TriStateCheckbox(state = state, modifier = Modifier.semantics {
+                    contentDescription = "Select all ${cat.title}"
+                }, onClick = {
                     onTickAll(state != ToggleableState.On)
                 })
                 Column(Modifier.weight(1f)) {
@@ -339,7 +371,7 @@ private fun CategoryHeader(
 }
 
 @Composable
-private fun ItemRow(item: JunkItem, checked: Boolean, onChecked: (Boolean) -> Unit) {
+private fun ItemRow(item: JunkItem, checked: Boolean, onPreview: () -> Unit, onChecked: (Boolean) -> Unit) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().clickable { onChecked(!checked) }.padding(start = 8.dp, end = 8.dp),
@@ -359,8 +391,88 @@ private fun ItemRow(item: JunkItem, checked: Boolean, onChecked: (Boolean) -> Un
             }
         }
         Text(formatBytes(item.size), style = MaterialTheme.typography.bodySmall)
+        if (!item.isDirectory && Photos.isPicture(item.file)) {
+            Spacer(Modifier.width(8.dp))
+            Picture(item.file, 160, "Preview ${item.file.name}",
+                Modifier.size(48.dp).clip(RoundedCornerShape(6.dp)).clickable(onClick = onPreview), ContentScale.Crop)
+        }
     }
     HorizontalDivider()
+}
+
+/** Loads a small copy off the main thread; shows a plain box until (or unless) it's ready. */
+@Composable
+private fun Picture(file: File, maxSide: Int, label: String, modifier: Modifier, scale: ContentScale) {
+    val image by produceState<ImageBitmap?>(null, file.path) {
+        value = withContext(Dispatchers.IO) { Photos.load(file, maxSide)?.asImageBitmap() }
+    }
+    Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant).semantics { contentDescription = label }) {
+        image?.let { Image(it, contentDescription = null, Modifier.fillMaxSize(), contentScale = scale) }
+    }
+}
+
+@Composable
+private fun PreviewDialog(item: JunkItem, onClose: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(item.file.name, style = MaterialTheme.typography.titleSmall) },
+        text = {
+            Column {
+                Picture(item.file, 800, "This one", Modifier.fillMaxWidth().height(200.dp), ContentScale.Fit)
+                item.keeper?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text("The one that stays: ${it.file.name}", style = MaterialTheme.typography.bodySmall)
+                    Picture(it.file, 800, "The one that stays", Modifier.fillMaxWidth().height(200.dp), ContentScale.Fit)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text("Close") } },
+    )
+}
+
+@Composable
+private fun SwitchRow(title: String, detail: String, on: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.toggleable(on, role = Role.Switch, onValueChange = onChange),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title)
+            Text(detail, style = MaterialTheme.typography.bodySmall)
+        }
+        Switch(checked = on, onCheckedChange = null)
+    }
+}
+
+@Composable
+private fun AutoTidyCard(vm: MainViewModel) {
+    Card {
+        Column(Modifier.padding(16.dp).fillMaxWidth()) {
+            SwitchRow("Weekly tidy", "Once a week, moves clear junk to the Recycle bin: temporary files, abandoned " +
+                "downloads, expired chat statuses and installers you no longer need. Never your photos or documents.",
+                vm.autoTidy) { vm.changeAutoTidy(it) }
+            vm.lastTidy?.let { (time, n) ->
+                Text("Last run ${DateFormat.getDateInstance().format(Date(time))}: $n item(s) moved.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun UsageCard(usage: List<Pair<String, Long>>) {
+    val most = usage.maxOf { it.second }
+    Card {
+        Column(Modifier.padding(16.dp).fillMaxWidth()) {
+            Text("What's using your space", style = MaterialTheme.typography.titleMedium)
+            Text("Your files only. For apps, see Biggest apps on the Apps tab.", style = MaterialTheme.typography.bodySmall)
+            usage.forEach { (kind, bytes) ->
+                Spacer(Modifier.height(8.dp))
+                Row { Text(kind, Modifier.weight(1f)); Text(formatBytes(bytes)) }
+                LinearProgressIndicator(progress = { bytes.toFloat() / most }, modifier = Modifier.fillMaxWidth())
+            }
+        }
+    }
 }
 
 @Composable
@@ -394,7 +506,7 @@ private fun SafetyCard() {
                     "No root. Android physically blocks normal apps from system files, so nothing that keeps your phone running can be touched.",
                     "Never touches the Android/ folder (app data, game files), with two exceptions: folders left by apps you've uninstalled, and old WhatsApp/Telegram media and expired statuses. Chats and chat backups are always off limits.",
                     "Skips hidden folders, never follows shortcuts (symlinks), never removes standard folders like DCIM or Download.",
-                    "Your own files (large files, duplicates, old downloads, screenshots, chat media, app leftovers) are never pre-ticked — you choose.",
+                    "Your own files (large files, duplicates, old downloads, screenshots, photos, chat media, app leftovers) are never pre-ticked — you choose.",
                     "Everything except regenerable caches goes to a Recycle bin for ${Trash.RETENTION_DAYS} days first.",
                     "Each file is re-checked right before cleaning; if anything changed since the scan, it's skipped.",
                     "Apps are only ever uninstalled through Android's own confirmation dialog.",

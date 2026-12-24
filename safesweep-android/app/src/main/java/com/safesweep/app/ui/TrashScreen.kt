@@ -50,7 +50,11 @@ fun TrashScreen(vm: MainViewModel, modifier: Modifier) {
                             "${Trash.RETENTION_DAYS} days so you can put them back, then removed for good automatically.",
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    if (entries.isNotEmpty()) Button(onClick = { confirmEmpty = true }) { Text("Empty now to free space") }
+                    vm.binBusy?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
+                    if (entries.isNotEmpty() && vm.binBusy == null) {
+                        Button(onClick = { confirmEmpty = true }) { Text("Empty now to free space") }
+                        TextButton(onClick = { vm.restoreAll() }) { Text("Put everything back") }
+                    }
                 }
             }
         }
@@ -68,8 +72,8 @@ fun TrashScreen(vm: MainViewModel, modifier: Modifier) {
                     Text("${formatBytes(e.size)} · deleted for good in ${daysLeft.coerceAtLeast(0)} days",
                         style = MaterialTheme.typography.bodySmall)
                     Row {
-                        TextButton(onClick = { vm.restore(e) }) { Text("Restore") }
-                        TextButton(onClick = { vm.deleteForever(e) }) { Text("Delete now") }
+                        TextButton(onClick = { vm.restore(e) }, enabled = vm.binBusy == null) { Text("Restore") }
+                        TextButton(onClick = { vm.deleteForever(e) }, enabled = vm.binBusy == null) { Text("Delete now") }
                     }
                 }
             }

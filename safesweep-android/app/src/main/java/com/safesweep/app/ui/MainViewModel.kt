@@ -12,16 +12,15 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
-import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.safesweep.app.PurgeJobService
 import com.safesweep.app.core.AppAnalyzer
 import com.safesweep.app.core.AppInfo
 import com.safesweep.app.core.CleanReport
-import com.safesweep.app.core.Cleaner
 import com.safesweep.app.core.JunkItem
-import com.safesweep.app.core.JunkScanner
 import com.safesweep.app.core.LastExit
+import com.safesweep.app.core.PhoneScan
 import com.safesweep.app.core.SafetyGuard
 import com.safesweep.app.core.ScanResult
 import com.safesweep.app.core.Selection
@@ -48,7 +47,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val guard = SafetyGuard(Environment.getExternalStorageDirectory())
     private val trash = Trash(guard)
 
-    private val prefs = app.getSharedPreferences("safesweep", Context.MODE_PRIVATE)
+    private val prefs = app.getSharedPreferences(PurgeJobService.PREFS, Context.MODE_PRIVATE)
 
     var storageAccess by mutableStateOf(false); private set
     var usageAccess by mutableStateOf(false); private set
@@ -74,7 +73,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var apps by mutableStateOf<List<AppInfo>?>(null); private set
     var appsLoading by mutableStateOf(false); private set
 
+    /** Also compare photos. Off by default because it has to open every one. */
+    var checkPhotos by mutableStateOf(false)
+    var autoTidy by mutableStateOf(prefs.getBoolean(PurgeJobService.AUTO_TIDY, false)); private set
+    val lastTidy: Pair<Long, Int>? get() = prefs.getLong(PurgeJobService.LAST_TIDY, 0).takeIf { it > 0 }
+        ?.let { it to prefs.getInt(PurgeJobService.LAST_TIDY_ITEMS, 0) }
+
     // recycle bin
+    var binBusy by mutableStateOf<String?>(null); private set
     var trashEntries by mutableStateOf<List<TrashEntry>>(emptyList()); private set
     var message by mutableStateOf<String?>(null)
 
@@ -131,21 +137,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val ticker = showProgress(latest) { scanProgress = it }
         scanJob = viewModelScope.launch {
             val (r, sel) = try { withContext(Dispatchers.IO) {
-                val pm = ctx.packageManager
-                val installed = runCatching { AppAnalyzer.installedPackageNames(ctx) }.getOrNull()
                 val job = coroutineContext
-                val st = StatFs(Environment.getDataDirectory().path)
-                JunkScanner(
-                    guard = guard,
-                    installedPackages = installed,
-                    config = JunkScanner.Config(
-                        preselectThumbnails = SpeedAdvisor.isLowOnSpace(st.totalBytes, st.availableBytes),
-                    ),
-                    apkVerdict = { f -> apkVerdict(pm, f) },
-                ).scan(
-                    progress = { n, cur -> latest.set(n to cur) },
-                    isCancelled = { !job.isActive },
-                ).let { it to Selection(it.items) }
+                PhoneScan.scan(ctx, guard, checkPhotos, { n, cur -> latest.set(n to cur) }, { !job.isActive })
+                    .let { it to Selection(it.items) }
             } } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -163,18 +157,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelScan() {
         scanJob?.cancel()
         scanning = false
-    }
-
-    /** Only an installer for an app you already have, at the same or a newer version, is redundant. */
-    private fun apkVerdict(pm: PackageManager, f: java.io.File): JunkScanner.ApkVerdict {
-        if (!f.name.endsWith(".apk", ignoreCase = true)) return JunkScanner.ApkVerdict("App bundle", false)
-        val info = runCatching { pm.getPackageArchiveInfo(f.path, 0) }.getOrNull()
-            ?: return JunkScanner.ApkVerdict("Can't be read, may be damaged", false)
-        val current = runCatching { pm.getPackageInfo(info.packageName, 0) }.getOrNull()
-            ?: return JunkScanner.ApkVerdict("App not installed", false)
-        return if (PackageInfoCompat.getLongVersionCode(current) >= PackageInfoCompat.getLongVersionCode(info))
-            JunkScanner.ApkVerdict("App already installed", true)
-        else JunkScanner.ApkVerdict("Newer than the version you have", false)
     }
 
     fun tick(group: Selection.Group, item: JunkItem, ticked: Boolean) {
@@ -195,17 +177,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun clean() {
         val sel = selection ?: return
         val scan = result ?: return
-        if (sel.tickedCount == 0 || cleaning || scanning) return
+        if (sel.tickedCount == 0 || cleaning || scanning || binBusy != null) return
         cleaning = true
         val latest = AtomicReference(0 to sel.tickedCount)
         val ticker = showProgress(latest) { cleanProgress = it }
         viewModelScope.launch {
             val (rep, left, leftSel) = withContext(Dispatchers.IO) {
                 val items = sel.tickedItems()
-                val installed = runCatching { AppAnalyzer.installedPackageNames(ctx) }.getOrDefault(emptySet())
-                    .mapTo(HashSet()) { it.lowercase() }
-                // If the list can't be read, treat every app as installed so its folder is left alone.
-                Cleaner(guard, trash, isInstalled = { installed.isEmpty() || it.lowercase() in installed })
+                PhoneScan.cleaner(ctx, guard, trash)
                     .clean(items) { done, total -> latest.set(done to total) }
                     .let { rep ->
                         val failed = rep.failures.mapTo(HashSet()) { it.first.path }
@@ -249,10 +228,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         loadTrash(); refreshPermissionsAndStats()
     }
 
-    fun emptyTrash() = viewModelScope.launch {
-        val left = withContext(Dispatchers.IO) { trash.list().count { !trash.delete(it) } }
-        message = if (left == 0) "Recycle bin emptied" else "$left item(s) could not be removed"
-        report = null
-        loadTrash(); refreshPermissionsAndStats()
+    /** Runs a job over the whole bin with a visible count, one at a time. */
+    private fun forWholeBin(verb: String, done: String, each: (TrashEntry) -> Boolean) {
+        if (binBusy != null || cleaning) return
+        binBusy = verb
+        val latest = AtomicReference(verb)
+        val ticker = showProgress(latest) { if (binBusy != null) binBusy = it }
+        viewModelScope.launch {
+            val failed = withContext(Dispatchers.IO) {
+                val all = trash.list()
+                all.withIndex().count { (i, e) ->
+                    latest.set("$verb ${i + 1} of ${all.size}")
+                    !runCatching { each(e) }.getOrDefault(false)
+                }
+            }
+            ticker.cancel()
+            binBusy = null
+            message = if (failed == 0) done else "$failed item(s) could not be done and are still in the bin"
+            report = null
+            refreshPermissionsAndStats()
+        }
+    }
+
+    fun emptyTrash() = forWholeBin("Emptying…", "Recycle bin emptied") { trash.delete(it) }
+
+    fun restoreAll() = forWholeBin("Restoring…", "Everything is back where it was") { trash.restore(it) == null }
+
+    fun changeAutoTidy(on: Boolean) {
+        autoTidy = on
+        prefs.edit().putBoolean(PurgeJobService.AUTO_TIDY, on).apply()
     }
 }

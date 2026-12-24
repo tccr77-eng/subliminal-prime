@@ -2,6 +2,9 @@ package com.safesweep.app
 
 import android.app.job.JobScheduler
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.os.Environment
 import android.os.SystemClock
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -11,11 +14,10 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
-import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
-import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -26,6 +28,7 @@ import com.safesweep.app.core.AppAnalyzer
 import com.safesweep.app.core.Category
 import com.safesweep.app.core.Cleaner
 import com.safesweep.app.core.JunkScanner
+import com.safesweep.app.core.PhoneScan
 import com.safesweep.app.core.SafetyGuard
 import com.safesweep.app.core.Trash
 import com.safesweep.app.core.deleteRecursivelySafely
@@ -149,7 +152,7 @@ class DeviceTest {
         rule.onNodeWithText("Scan now").performClick()
         waitFor("Scan again")
         scrollTo("Old downloads")
-        val box = { rule.onAllNodes(isToggleable()).onLast() }
+        val box = { rule.onNodeWithContentDescription("Select all Old downloads") }
         var worst = 0L
         repeat(6) {
             val t = SystemClock.elapsedRealtime()
@@ -167,6 +170,72 @@ class DeviceTest {
         rule.waitUntil(300_000) { File(root, "Download/many").list().isNullOrEmpty() }
         assertEquals(6_000, Trash(SafetyGuard(root)).list().size)
         File(root, "Download/many").delete()
+    }
+
+    private fun photo(name: String, ageSeconds: Long, seed: Long, quality: Int, dark: Boolean = false): File {
+        val b = Bitmap.createBitmap(1600, 1200, Bitmap.Config.ARGB_8888)
+        val c = Canvas(b)
+        val r = java.util.Random(seed)
+        val p = Paint()
+        for (y in 0 until 60) for (x in 0 until 80) {
+            val v = if (dark) r.nextInt(12) else 30 + r.nextInt(200)
+            p.color = Color.rgb(v, v, v)
+            c.drawRect(x * 20f, y * 20f, x * 20f + 20, y * 20f + 20, p)
+        }
+        return File(root, "DCIM/Camera/$name").apply {
+            parentFile!!.mkdirs()
+            outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, quality, it) }
+            setLastModified(System.currentTimeMillis() - 5 * day - ageSeconds * 1000)
+            made += this
+        }
+    }
+
+    @Test
+    fun photoCheckPreviewAndPutEverythingBack() {
+        val best = photo("p1.jpg", 10, 5, 100)
+        val lesser = photo("p2.jpg", 9, 5, 90)
+        val other = photo("p3.jpg", 8, 77, 95)
+        for (f in listOf(best, lesser, other)) assertTrue("${f.name} ${f.length()}", f.length() > 100 * 1024)
+        waitFor("Scan now")
+        rule.onNodeWithText("Also check photos (slower)", substring = true).performClick()
+        rule.onNodeWithText("Scan now").performClick()
+        waitFor("Scan again")
+        scrollTo("Similar photos")
+        rule.onNodeWithText("Similar photos").performClick()
+        rule.waitForIdle()
+        scrollTo("p2.jpg")
+        shot("10-similar")
+        assertTrue(rule.onAllNodesWithText("p3.jpg").fetchSemanticsNodes().isEmpty())
+        rule.onNodeWithContentDescription("Preview p2.jpg").performClick()
+        waitFor("The one that stays: p1.jpg")
+        SystemClock.sleep(1500)
+        shot("11-compare")
+        rule.onNodeWithText("Close").performClick()
+        rule.onNodeWithContentDescription("Select all Similar photos").performScrollTo().performClick()
+        rule.onNodeWithText("Clean 1 items", substring = true).performClick()
+        rule.onAllNodesWithText("Clean").filterToOne(hasAnyAncestor(isDialog())).performClick()
+        rule.waitUntil(30_000) { !lesser.exists() }
+        assertTrue(best.exists() && other.exists())
+        scrollTo("What's using your space")
+        shot("12-usage")
+        rule.onNodeWithText("Recycle bin").performClick()
+        waitFor("Put everything back")
+        rule.onNodeWithText("Put everything back").performClick()
+        rule.waitUntil(30_000) { lesser.exists() }
+    }
+
+    @Test
+    fun weeklyTidyOnlyMovesClearJunk() {
+        val junk = file("Download/x.crdownload", 5_000, 30)
+        val log = file("Documents/y.log", 5_000, 30)
+        val keep = listOf(file("Download/letter.pdf", 5_000, 400), file("DCIM/Camera/z.jpg", 5_000, 400),
+            file("Pictures/Screenshots/s.png", 5_000, 400), file("Download/v.mp4", 5_000, 400))
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val rep = PhoneScan.autoTidy(ctx, SafetyGuard(root)) { false }
+        assertEquals(rep.failures.toString(), 2, rep.itemsDone)
+        assertFalse(junk.exists() || log.exists())
+        keep.forEach { assertTrue(it.path, it.exists()) }
+        assertEquals(2, Trash(SafetyGuard(root)).list().size)
     }
 
     /** Moves out of Android/media and back again are the riskiest file operations, so prove them on-device. */
